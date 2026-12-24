@@ -156,6 +156,12 @@ Because every pin shares **one PIO0 state machine** clocking out 32-bit GPIO bit
 - **Best practice:** split long runs across **multiple GPIOs** (and chain them end-to-end in software with the **Virtual Strip Builder**) or move the longest strip onto a **second Pico** so the whole installation stays fast.
 - *(Using variable per-pin lengths saves **W5500 Ethernet/SPI bytes** because short pins don't send wasted padding pixels — only the PIO wire time waits on the longest pin.)*
 
+### Why the 400 FPS Cap? (LED Driver IC Limit)
+The `400 FPS` (`2.5 ms`) ceiling matches the **internal PWM refresh rate inside classic WS2811 LED driver ICs** (~`400 Hz`):
+- Each WS2811 pixel completes one internal PWM cycle every `~2.5 ms`. Sending frames faster than `400 FPS` overwrites the pixel before a single PWM cycle finishes — giving **no extra smoothness** and risking uneven dimming or beat flicker.
+- Classic WS2811 also requires a `≥ 280–300 µs` LOW reset latch between frames (`320 µs` in firmware).
+- **Newer ICs** have faster internal PWM (e.g., WS2812B-V5 / SK6812 / WS2815 ~`1.2–2 kHz`, GS8208 ~`8 kHz`). On those chips, the practical ceiling becomes **wire time + W5500 SPI throughput + the software `TARGET_FPS = 400` cap** (`server/src/engine.rs`).
+
 ---
 
 ## Build & Run
