@@ -125,16 +125,46 @@ cargo test --lib
 cargo build --release
 ./target/release/ws2811-server
 ```
-Web UI listens on `http://<host>:3000/`.
+Web UI listens on `http://<host>:3000/`. Or install as a `systemd` service on Linux:
+```bash
+./deploy/install_linux.sh
+# Optional: INSTALL_DIR=/opt/hfrl400 TARGET_CPU=silvermont ./deploy/install_linux.sh
+```
+
+#### Instruction Sets & Compile Speedup Notes
+The pre-built `x86_64-unknown-linux-gnu` release binary is **portable** (no non-baseline CPU instructions baked into normal codegen) and automatically enables **runtime-dispatched x86_64 SIMD** via `std::arch::is_x86_feature_detected!`:
+
+| Hot Path | Instruction Set | Intrinsic / Throughput | Fallback |
+|---|---|---|---|
+| `ColorOrder::apply_slice` (`color.rs`) | **SSSE3** | `_mm_shuffle_epi8` (5 RGB pixels/iter) | Scalar |
+| `estimate_ma` (`color.rs`) | **SSE4.1** | `_mm_sad_epu8` (16 bytes/iter) | Scalar |
+| `scale_rgb` (`color.rs`) | **SSE4.1** | `_mm_mullo_epi16` (8 bytes/iter) | Scalar |
+| `crossfade_sse41` (`engine.rs`) | **SSE4.1** | `_mm_mullo_epi16` (8 bytes/iter) | Scalar |
+
+For maximum speed when compiling on your own host, pass `RUSTFLAGS`:
+```bash
+# Best tuning for the exact CPU you build on (enables AVX2/FMA/etc. for auto-vectorization)
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+
+# Low-power Intel Atom x5-Z8350 (e.g. Dell Wyse 3040)
+RUSTFLAGS="-C target-cpu=silvermont -C target-feature=+sse4.1,+sse4.2" cargo build --release
+
+# Modern x86_64 CPUs (Haswell+ / Zen+, enables AVX2 + FMA + BMI2)
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+```
+*(No AVX2/AVX-512 intrinsics are currently hand-written; `x86-64-v3`/`native` only improves LLVM auto-vectorization and codegen. Pre-built Linux binaries require `glibc >= 2.39` — build from source or `musl` for older distros.)*
 
 ### Firmware (RP2040 Pico + W5500)
-Set a unique `PICO_NODE_ID` per board (`1`, `2`, `3`, …) so Ethernet MAC addresses (`02:00:00:28:11:xx`) never collide:
+Set a unique `PICO_NODE_ID` per board (`1`, `2`, `3`, …) so Ethernet MAC addresses (`02:00:00:28:11:xx`) never collide. DHCP runs first (`hfrl-pico-<id>`); fallback static IP defaults to `192.168.1.(200+id)` / gw `192.168.1.1`:
 ```bash
 cd firmware
 cmake -B build -DPICO_NODE_ID=1
+# Optional fallback static IPv4 override:
+# cmake -B build -DPICO_NODE_ID=1 -DSTATIC_IP_A=192 -DSTATIC_IP_B=168 -DSTATIC_IP_C=1 -DSTATIC_GW_D=1
 cmake --build build -j
 ```
-Flash `build/ws2811_pico_ddp_node1.uf2` over BOOTSEL USB the first time; subsequent updates can be pushed over Ethernet via the built-in OTA endpoint.
+Flash `build/ws2811_pico_ddp.uf2` over BOOTSEL USB the first time; subsequent updates (and per-GPIO strip lengths `0..400/pin`) can be pushed over Ethernet via the built-in OTA endpoint.
+*(RP2040 firmware runs entirely from SRAM via `copy_to_ram` to eliminate XIP flash cache misses at 400 FPS and uses PIO0 + DMA for deterministic 22-channel parallel output.)*
 
 ---
 
