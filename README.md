@@ -1,0 +1,156 @@
+# HFRL400 — High FPS Rust LED 400
+
+A custom **400 FPS** Rust LED engine (`server/`) paired with **22-channel parallel RP2040 + W5500 Ethernet DDP** receiver firmware (`firmware/`), designed for large outdoor WS2811/WS2812 installations with zero-allocation rendering, real-time amp limiting, and a browser-based studio UI.
+
+---
+
+## Screenshots
+
+### Show View — Live Stage, Color Wheel & 344 Effects
+![HFRL400 Show View](docs/images/ui-show.jpg)
+
+### Virtual Strip Builder & Pin Finder
+![HFRL400 Virtual Strip Builder](docs/images/ui-strips.png)
+
+---
+
+## Key Features
+- **High-FPS Rust Render Engine:** decoupled `axum` control plane + dedicated OS render thread using lock-free `arc-swap` config swaps and zero per-frame heap allocations (`4,096`-entry gamma 2.2 LUT, FPS-aware Bayer temporal dithering at ≥ 200 FPS).
+- **344 Built-In Effects:** 1D, 2D matrix, audio-reactive, text/GIF scroller, and **34 physics-based particle effects** (marked with atom icon badges and a **Particles** filter chip).
+- **72+ Built-In & Custom Palettes:** procedural palette catalog + Custom Gradient Forge.
+- **22 Parallel Outputs per RP2040:** per-GPIO **variable strip lengths** (`0..400` LEDs/pin, up to `8,800` LEDs/Pico), persisted across reboots and pushed over Ethernet OTA.
+- **Virtual Strip Builder & Pin Finder:** series/parallel chains, per-chain locking, live pin-finding override, and chain grouping.
+- **Live Power Estimator & ABL Limiter:** real-time SSE4.1 current/watt estimation (5V / 12V / 24V), topbar live amp badge, per-controller `Max A` limits, `mA/ch`, and shared PSU group limits.
+- **Real-Time & Smart-Home Protocols:** DDP (`4048`), Discovery/Beacon (`4049`), Art-Net, E1.31, TPM2.net, UDP RGB (`21324`), Hyperion (`19444`), AudioSync (`11988`), MQTT Home Assistant discovery, and UPnP/Hue.
+
+---
+
+## Supported LEDs & Limits
+
+The RP2040 PIO driver (`firmware/src/ws2811.pio`) outputs **24-bit RGB single-wire** data at **781.25 kHz** (`1.28 µs/bit`, `T0H = 320 ns`, `T1H = 720 ns`, reset latch `320 µs`) with all 6 color orders (`RGB`, `GRB`, `BRG`, `RBG`, `BGR`, `GBR`):
+
+| Supported (800 kHz, 24-bit RGB) | Typical Color Order |
+|---|---|
+| **WS2811** (5V / 12V / 24V, 800 kHz mode) | `RGB` / `BRG` |
+| **WS2812 / WS2812B / WS2812B-V5** | `GRB` |
+| **WS2813** (dual-data backup) | `GRB` |
+| **WS2815** (12V single-wire) | `GRB` |
+| **WS2818** (800 kHz backup-data) | `RGB` |
+| **SK6812 (RGB only)** | `GRB` |
+| **GS8208**, **UCS1903/B**, **SM16703**, **TM1804/1809/1812**, **GW6205** | `RGB` / `GRB` / `BRG` |
+
+> **Not currently supported:** RGBW / 32-bit strips (SK6812 RGBW, WS2814, TM1814), 2-wire clocked strips (APA102/DotStar, SK9822, WS2801), and 400 kHz-only legacy chips.
+
+- **Per Pico:** 22 GPIOs, max `400` LEDs/pin, max `8,800` LEDs/board (`MAX_FRAME_LEDS`)
+- **Server Buffer:** `16,000` LEDs (`4 × 4,000`)
+
+---
+
+## Hardware Wiring Guide
+
+### 1. System Architecture
+```text
+Dell Wyse 3040 / Linux Host (HFRL400 Server)
+   │  Wired Ethernet — DDP v1 (UDP 4048) + Discovery/OTA (UDP 4049)
+   ▼
+RP2040 Pico + W5500 SPI Ethernet (1 or more controllers)
+   │  22 parallel 3.3V GPIOs
+   ▼
+3.3V → 5V Level Shifter (74HCT244 / 74AHCT244 or diode-dropped 74HC244)
+   │  Series resistor + twisted pair (Data + signal GND)
+   ▼
+WS2811 / WS2812 / WS2815 Addressable LED Strips
+```
+
+### 2. RP2040 Pico ↔ W5500 Ethernet Wiring (SPI0)
+
+| W5500 Pin | RP2040 Pico GPIO | Notes |
+|---|---|---|
+| `MISO` | `GP16` | SPI0 RX |
+| `CS / SCS` | `GP17` | SPI0 CSn |
+| `SCK / SCLK` | `GP18` | SPI0 SCK |
+| `MOSI` | `GP19` | SPI0 TX |
+| `RST` | `RUN` | Frees `GP20` for LED output |
+| `GND` | `GND` | Keep SPI ground returns short and solid |
+| `3.3V / 5V` | External `3.3V` (or `5.2V` on 5V-regulator boards) | Do **not** overload a clone Pico's onboard 3.3V LDO |
+
+### 3. RP2040 Pico 22 LED Output GPIOs
+Leaves `GP16..19` free for SPI0 (W5500) and avoids internal `GP23`, `GP24`, `GP25`:
+
+| Channel | GPIO | Channel | GPIO | Channel | GPIO |
+|---|---|---|---|---|---|
+| `ch 0` | `GP0` | `ch 8` | `GP8` | `ch 16` | `GP20` |
+| `ch 1` | `GP1` | `ch 9` | `GP9` | `ch 17` | `GP21` |
+| `ch 2` | `GP2` | `ch 10` | `GP10` | `ch 18` | `GP22` |
+| `ch 3` | `GP3` | `ch 11` | `GP11` | `ch 19` | `GP26` |
+| `ch 4` | `GP4` | `ch 12` | `GP12` | `ch 20` | `GP27` |
+| `ch 5` | `GP5` | `ch 13` | `GP13` | `ch 21` | `GP28` |
+| `ch 6` | `GP6` | `ch 14` | `GP14` | | |
+| `ch 7` | `GP7` | `ch 15` | `GP15` | | |
+
+### 4. Power Rail & Level Shifting (`3.3V` → `~5V`)
+- **Logic / Strip Reference Rail:** `5.2V` (safe for WS2811, Pico `VSYS`, W5500 `5V`, and `74HCT244` / `SN75174`). Never exceed `5.5V` on WS2811 `DIN`.
+- **Recommended Buffer:** `74HCT244` or `74AHCT244` (`2.0V` TTL input threshold) powered directly at `5.2V` with **0 diodes**.
+- **Alternative (standard `74HC244`):** CMOS `0.7×VCC` threshold requires dropping `VCC` below `4.7V` using 2× `0.3V` Schottky diodes in series:
+
+```text
+5.2V ──▶|──▶|──┬──▶ 74HC244 VCC (Pin 20)  [~4.6V]
+     (2x 0.3V) ├──[ 1 kΩ ]──▶ GND         (preload so diodes hold full drop)
+               ├──|| 10 µF ──▶ GND        (bulk switching spike decoupling)
+               └──|| 100 nF ─▶ GND        (HF decoupling right at Pin 20)
+```
+
+- **12V / 24V LED strips:** still use `3.3V → 5V` level shifting on the **data** line. Connect strip power `GND` and controller signal `GND` together.
+
+### 5. Cable Distance & Series Resistor Guidelines (@ 800 kHz)
+
+| Run Length | Wiring | Output Series Resistor |
+|---|---|---|
+| `0 – 3 m` | Any wire | `33 Ω – 68 Ω` |
+| `3 – 5 m` | Parallel / twisted pair | `68 Ω – 100 Ω` |
+| `5 – 10 m` | **CAT5/CAT6 twisted pair** (Data + signal `GND`) | `100 Ω` (`82–100 Ω`, 1/4W; do **not** use `200 Ω` — two `200 Ω` in parallel = `100 Ω`) |
+| `10 – 20 m` | Dual-booster hop (or null-pixel repeater at 10 m) | `100 Ω` out → 10 m twisted pair → `200–330 Ω` in → Booster 2 (`4.9–5.2V`, `100 nF` decoupling) → `100 Ω` out → 10 m twisted pair |
+| `10 m – 100+ m` | **RS-422 differential** (`SN75174` TX → twisted pair → `SN75175`/`MAX485` RX) | `120 Ω` termination across A/B at receiver + `33–68 Ω` to first `DIN` |
+
+> **Critical Ground Rule:** Always pair each data wire with a dedicated signal `GND` twisted with it. Never route heavy LED strip `V-` return current through thin CAT5/6 signal ground.
+
+---
+
+## Build & Run
+
+### Server (Rust)
+```bash
+cd server
+cargo test --lib
+cargo build --release
+./target/release/ws2811-server
+```
+Web UI listens on `http://<host>:3000/`.
+
+### Firmware (RP2040 Pico + W5500)
+Set a unique `PICO_NODE_ID` per board (`1`, `2`, `3`, …) so Ethernet MAC addresses (`02:00:00:28:11:xx`) never collide:
+```bash
+cd firmware
+cmake -B build -DPICO_NODE_ID=1
+cmake --build build -j
+```
+Flash `build/ws2811_pico_ddp_node1.uf2` over BOOTSEL USB the first time; subsequent updates can be pushed over Ethernet via the built-in OTA endpoint.
+
+---
+
+## Inspirations & Acknowledgments
+
+HFRL400 builds on ideas, algorithms, effect concepts, and open protocols pioneered by the LED and open-source lighting community:
+
+- **Community Addressable LED Firmware & Effect Libraries:** Inspired by open-source microcontroller LED controllers for segment layouts, 1D/2D effect designs, Perlin-noise palettes, particle-physics systems, Morse/clock/matrix effects, AudioSync framing, and JSON API conventions (reimplemented in safe, zero-allocation Rust).
+- **[FastLED](https://github.com/FastLED/FastLED):** Color math, rainbow/spectrum HSV conversions, `HeatColor`, easing/wave functions, beat generators, dithering concepts, and classic animations (`Fire 2012`, `Pride 2015`, `Pacifica`, `Twinklefox`, `Sinelon`, `Juggle`, `BPM`, `Colorwaves`).
+- **[LedFx](https://github.com/LedFx/LedFx):** Audio-reactive effect concepts (`Wavelength`, `Energy`, `Scroll`, `Power`, `Blade Power`, `PitchSpec`, `Melt`, `Crawler`, `Block Reflections`, `2D Equalizer`, `2D Digital Rain`).
+- **[OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB):** Effect inspirations (`Breathing`, `Color Wheel`, `Crossing Beacons`, `Double Rainbow`, `Hypnotoad`, `Marquee`, `Mosaic`, `Motion Point`, `Rain`, `Rotating Beam`, `Visor`, `Wavy`, `ZigZag`, `Starry Night`, `Sunrise`, `Swap`).
+- **[Artemis RGB](https://github.com/Artemis-RGB/Artemis):** Radial, layered wave, and starlight effect concepts.
+- **[Project Aurora](https://github.com/antonpup/Aurora):** Health-bar, flashbang, typing ripple, and ambient effect concepts.
+- **[Keyboard Visualizer](https://gitlab.com/CalcProgrammer1/KeyboardVisualizer) (KVIZ):** Rainbow bars, bass pulse, mirror bars, and spectrum visualizer concepts.
+- **[liquidctl](https://github.com/liquidctl/liquidctl) & Razer Chroma:** `Tai-Chi`, `Wave`, and `Starlight` effect concepts.
+- **[Hyperion](https://github.com/hyperion-project/hyperion.ng):** UDP ambient-lighting listener protocol (`19444`).
+- **Open Lighting & Networking Protocols:** **DDP v1** (Distributed Display Protocol, `4048`), **Art-Net**, **E1.31 (sACN)**, **TPM2.net**, **UDP RGB / Sync** (`21324`), **AudioSync** (`11988`), and **Home Assistant MQTT Discovery**.
+- **Hardware & Runtime Ecosystem:** [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk), **WIZnet W5500**, [axum](https://github.com/tokio-rs/axum), [tokio](https://github.com/tokio-rs/tokio), [arc-swap](https://github.com/vorner/arc-swap), and [serde](https://github.com/serde-rs/serde).
+
