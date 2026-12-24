@@ -1199,7 +1199,10 @@ pub fn run_render_loop(
     let mut fps_frames = 0u64;
     let mut prev_frame_start: Option<Instant> = None;
     let mut last_cfg_ptr = Arc::as_ptr(&config_store.load());
-    let mut last_target_fps: u32 = config_store.load().target_fps.clamp(10, 400);
+    let mut last_target_fps: u32 = {
+        let c = config_store.load();
+        c.target_fps.clamp(10, c.max_fps.clamp(10, 1000))
+    };
     let mut trans_frame: u64 = 0;
     let mut trans_total_frames: u64 = 0;
     let mut off_flush_frames: u8 = 5;
@@ -1216,7 +1219,8 @@ pub fn run_render_loop(
         let ledmap = ledmap_store.load();
         let media = media_store.load();
 
-        let target_fps = cfg.target_fps.clamp(10, 400);
+        let max_fps = cfg.max_fps.clamp(10, 1000);
+        let target_fps = cfg.target_fps.clamp(10, max_fps);
         if target_fps != last_target_fps {
             last_target_fps = target_fps;
             fps_frames = 0;

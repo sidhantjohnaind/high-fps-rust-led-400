@@ -203,6 +203,8 @@ pub struct EngineConfig {
     pub bri: u8,
     #[serde(default = "default_target_fps")]
     pub target_fps: u32,
+    #[serde(default = "default_max_fps")]
+    pub max_fps: u32,
     pub transition_ms: u16,
     pub transition_style: TransitionStyle,
     pub boot_preset: u8,
@@ -235,6 +237,7 @@ pub struct EngineConfig {
 }
 
 fn default_target_fps() -> u32 { 400 }
+fn default_max_fps() -> u32 { 400 }
 fn default_true() -> bool { true }
 fn default_tz_mins() -> i16 { 0 } // UTC (set local offset in UI or cfg.json, e.g. IST = 330)
 fn default_lat() -> f32 { 0.0 }
@@ -246,6 +249,7 @@ impl Default for EngineConfig {
             on: true,
             bri: 127,
             target_fps: default_target_fps(),
+            max_fps: default_max_fps(),
             transition_ms: 700,
             transition_style: TransitionStyle::Crossfade,
             boot_preset: 0,

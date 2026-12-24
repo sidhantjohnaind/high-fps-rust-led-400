@@ -1321,6 +1321,8 @@
         <option value="200">200 FPS</option>
         <option value="240">240 FPS</option>
         <option value="400">400 FPS</option>
+        <option value="500">500 FPS</option>
+        <option value="600">600 FPS</option>
       </select>
 
       <button id="btn-nl" class="btn btn-sm" onclick="toggleSleepPop(event)" title="Sleep Timer (Auto-Off)" style="gap:0.3rem;padding:0.3rem 0.55rem">
@@ -1871,6 +1873,13 @@
             <div class="switch-meta"><strong>Dynamic Pico Discovery</strong><span>Auto-scans LAN subnets &amp; follows moved/new Picos</span></div>
             <input id="sw-auto-discover" class="sw" type="checkbox" checked onchange="cfg.auto_discover=this.checked;pushState();showToast(this.checked?'Dynamic discovery ON':'Dynamic discovery OFF')">
           </label>
+          <div class="switch-row" style="align-items:center">
+            <div class="switch-meta">
+              <strong>Max FPS Cap</strong>
+              <span>Default 400 (matches WS2811 ~400 Hz PWM); raise for 2–8 kHz ICs on short pins</span>
+            </div>
+            <input id="cfg-max-fps" class="inp mono" type="number" min="10" max="1000" step="10" value="400" style="width:82px;text-align:right;padding:0.28rem 0.5rem;font-size:0.76rem" onchange="setMaxFpsCap(this.value)">
+          </div>
           <div class="switch-row" style="align-items:center">
             <div class="switch-meta">
               <strong>Low Bandwidth Mode</strong>
@@ -2454,8 +2463,19 @@ function calcAutoMaxFps() {
   const wireFps = Math.floor(1000000 / (maxLeds * 30.72 + 320));
   const maxPicoLeds = Math.max(0, ...(cfg.outputs || []).map(o => +o.led_count || 0));
   // W5500 at 25 MHz SPI safely sustains ~1.8 MB/s DDP payload (~600k LED-updates/sec per Pico)
-  const spiFps = maxPicoLeds > 0 ? Math.floor(1800000 / (maxPicoLeds * 3)) : 400;
-  return { maxLeds, fps: Math.max(10, Math.min(400, wireFps, spiFps)) };
+  const spiFps = maxPicoLeds > 0 ? Math.floor(1800000 / (maxPicoLeds * 3)) : 1000;
+  const maxCap = Math.max(10, Math.min(1000, +(cfg.max_fps || 400)));
+  return { maxLeds, fps: Math.max(10, Math.min(maxCap, wireFps, spiFps)) };
+}
+function setMaxFpsCap(val) {
+  const cap = Math.max(10, Math.min(1000, Math.round(+val || 400)));
+  cfg.max_fps = cap;
+  if ((cfg.target_fps || 400) > cap) cfg.target_fps = cap;
+  const el = document.getElementById('cfg-max-fps');
+  if (el) el.value = String(cap);
+  updateAutoFpsLabel();
+  pushState();
+  showToast(`Max FPS cap set to ${cap} FPS`);
 }
 function updateAutoFpsLabel() {
   const info = calcAutoMaxFps();
@@ -2469,7 +2489,7 @@ function onFpsSelectChange(val) {
     if (info.fps <= 0) { showToast('No LEDs configured yet'); return; }
     cfg.target_fps = info.fps;
   } else {
-    cfg.target_fps = +val;
+    cfg.target_fps = Math.min(+val, Math.max(10, Math.min(1000, +(cfg.max_fps || 400))));
   }
   showToast(`Target FPS: ${cfg.target_fps}`);
   pushState();
@@ -2520,6 +2540,8 @@ function syncUI() {
 
   document.getElementById('sw-stop-udp-off').checked = cfg.stop_udp_when_off !== false;
   document.getElementById('sw-auto-discover').checked = cfg.auto_discover !== false;
+  const maxFpsEl = document.getElementById('cfg-max-fps');
+  if (maxFpsEl) maxFpsEl.value = String(Math.max(10, Math.min(1000, +(cfg.max_fps || 400))));
   document.getElementById('sw-sync-send').checked = !!cfg.sync_send;
   document.getElementById('sw-sync-recv').checked = !!cfg.sync_recv;
   document.getElementById('trans-ms').value = cfg.transition_ms ?? 700;
