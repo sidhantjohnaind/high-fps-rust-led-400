@@ -17,6 +17,18 @@
 #ifndef PICO_NODE_ID
 #define PICO_NODE_ID 1
 #endif
+#ifndef STATIC_IP_A
+#define STATIC_IP_A 192
+#endif
+#ifndef STATIC_IP_B
+#define STATIC_IP_B 168
+#endif
+#ifndef STATIC_IP_C
+#define STATIC_IP_C 1
+#endif
+#ifndef STATIC_GW_D
+#define STATIC_GW_D 1
+#endif
 
 #define STATUS_LED_PIN    (25u)
 #define PACKET_TIMEOUT_US (10000000u) // 10s blanking safety timeout (prevents blinks on brief stalls)
@@ -190,9 +202,9 @@ int main(void) {
 
     w5500_net_config_t net_cfg = {
         .mac     = {0x02, 0x00, 0x00, 0x28, 0x11, (uint8_t)PICO_NODE_ID},
-        .ip      = {192, 168, 29, (uint8_t)(200 + PICO_NODE_ID)},
+        .ip      = {(uint8_t)STATIC_IP_A, (uint8_t)STATIC_IP_B, (uint8_t)STATIC_IP_C, (uint8_t)(200 + PICO_NODE_ID)},
         .subnet  = {255, 255, 255, 0},
-        .gateway = {192, 168, 29, 1},
+        .gateway = {(uint8_t)STATIC_IP_A, (uint8_t)STATIC_IP_B, (uint8_t)STATIC_IP_C, (uint8_t)STATIC_GW_D},
     };
 
     bool net_ok = w5500_init(&net_cfg);

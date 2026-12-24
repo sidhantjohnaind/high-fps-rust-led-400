@@ -1775,9 +1775,9 @@
           </div>
         </div>
         <div class="row" style="margin-top:0.6rem;font-size:0.74rem;color:var(--ink-2)">
-          <label class="fld-label">Lat <input id="sch-lat" class="inp mono" type="number" step="0.01" value="23.3441" style="width:82px"></label>
-          <label class="fld-label">Lon <input id="sch-lon" class="inp mono" type="number" step="0.01" value="85.3096" style="width:82px"></label>
-          <label class="fld-label">TZ (min) <input id="sch-tz" class="inp mono" type="number" step="15" value="330" style="width:74px" title="IST = 330"></label>
+          <label class="fld-label">Lat <input id="sch-lat" class="inp mono" type="number" step="0.01" value="0.00" style="width:82px"></label>
+          <label class="fld-label">Lon <input id="sch-lon" class="inp mono" type="number" step="0.01" value="0.00" style="width:82px"></label>
+          <label class="fld-label">TZ (min) <input id="sch-tz" class="inp mono" type="number" step="15" value="0" style="width:74px" title="Offset from UTC in minutes (e.g. 0 = UTC, 330 = IST, -300 = EST)"></label>
           <label class="fld-label" style="cursor:pointer;margin-left:auto"><input id="sch-auto-daily" class="sw" type="checkbox" checked> Auto-update daily (season)</label>
         </div>
       </div>
@@ -1799,9 +1799,9 @@
             </div>
           </div>
           <div class="seg-grid" style="grid-template-columns:repeat(3,1fr);margin-top:0">
-            <label>TZ Offset (min)<input id="tz-off" class="inp mono" type="number" value="330" onchange="cfg.tz_offset_mins=+this.value;pushState()"></label>
-            <label>Latitude<input id="lat-val" class="inp mono" type="number" step="0.001" value="28.614" onchange="cfg.latitude=+this.value;pushState()"></label>
-            <label>Longitude<input id="lon-val" class="inp mono" type="number" step="0.001" value="77.209" onchange="cfg.longitude=+this.value;pushState()"></label>
+            <label>TZ Offset (min)<input id="tz-off" class="inp mono" type="number" value="0" onchange="cfg.tz_offset_mins=+this.value;pushState()"></label>
+            <label>Latitude<input id="lat-val" class="inp mono" type="number" step="0.001" value="0.000" onchange="cfg.latitude=+this.value;pushState()"></label>
+            <label>Longitude<input id="lon-val" class="inp mono" type="number" step="0.001" value="0.000" onchange="cfg.longitude=+this.value;pushState()"></label>
           </div>
         </div>
       </div>

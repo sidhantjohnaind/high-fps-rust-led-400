@@ -192,7 +192,7 @@ pub fn detect_local_prefixes() -> Vec<String> {
 
     // Primary cross-platform trick: route lookup via unconnected-send UDP socket (no packet sent)
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
+        if sock.connect("192.0.2.1:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip().to_string();
                 let parts: Vec<&str> = ip.split('.').collect();
@@ -632,28 +632,28 @@ mod tests {
     fn parses_linux_arp_and_identifies_hfrl_pico_mac() {
         let sample = "\
 IP address       HW type     Flags       HW address            Mask     Device
-192.168.29.201   0x1         0x0         02:00:00:28:11:01     *        enp1s0
-192.168.29.202   0x1         0x2         aa:32:7e:89:1a:aa     *        enp1s0
-192.168.29.205   0x1         0x2         02:00:00:28:11:05     *        enp1s0
-192.168.29.99    0x1         0x0         00:00:00:00:00:00     *        wlan0
+192.0.2.201   0x1         0x0         02:00:00:28:11:01     *        eth0
+192.0.2.202   0x1         0x2         aa:32:7e:89:1a:aa     *        eth0
+192.0.2.205   0x1         0x2         02:00:00:28:11:05     *        eth0
+192.0.2.99    0x1         0x0         00:00:00:00:00:00     *        wlan0
 ";
         let arp = parse_proc_arp(sample);
         assert_eq!(arp.len(), 3);
-        assert_eq!(arp.get("192.168.29.201"), Some(&("02:00:00:28:11:01".to_string(), false)));
-        assert_eq!(arp.get("192.168.29.202"), Some(&("aa:32:7e:89:1a:aa".to_string(), true)));
+        assert_eq!(arp.get("192.0.2.201"), Some(&("02:00:00:28:11:01".to_string(), false)));
+        assert_eq!(arp.get("192.0.2.202"), Some(&("aa:32:7e:89:1a:aa".to_string(), true)));
         assert_eq!(parse_node_id_from_mac("02:00:00:28:11:05"), Some(5));
         assert_eq!(parse_node_id_from_mac("aa:32:7e:89:1a:aa"), None);
     }
 
     #[test]
     fn parses_ping_rtt_and_beacon_and_reconciles() {
-        assert_eq!(extract_ip("192.168.29.201:4048"), "192.168.29.201");
-        assert_eq!(parse_ping_rtt_ms("64 bytes from 192.168.29.201: icmp_seq=1 ttl=128 time=1.24 ms"), Some(1.24));
-        assert_eq!(parse_ping_rtt_ms("Reply from 192.168.29.201: bytes=32 time<1ms TTL=128"), Some(0.5));
+        assert_eq!(extract_ip("192.0.2.201:4048"), "192.0.2.201");
+        assert_eq!(parse_ping_rtt_ms("64 bytes from 192.0.2.201: icmp_seq=1 ttl=128 time=1.24 ms"), Some(1.24));
+        assert_eq!(parse_ping_rtt_ms("Reply from 192.0.2.201: bytes=32 time<1ms TTL=128"), Some(0.5));
 
-        let b = parse_beacon_payload("HFRL400:3:192.168.29.160:02:00:00:28:11:03:8:150", "192.168.29.160").unwrap();
+        let b = parse_beacon_payload("HFRL400:3:192.0.2.160:02:00:00:28:11:03:8:150", "192.0.2.160").unwrap();
         assert_eq!(b.node_id, 3);
-        assert_eq!(b.ip, "192.168.29.160");
+        assert_eq!(b.ip, "192.0.2.160");
         assert_eq!(b.mac, "02:00:00:28:11:03");
         assert_eq!(b.pins, 8);
         assert_eq!(b.leds_per_pin, 150);
@@ -662,7 +662,7 @@ IP address       HW type     Flags       HW address            Mask     Device
         cfg.outputs = vec![
             OutputConfig {
                 name: "Pico 1".into(),
-                addr: "192.168.29.201:4048".into(),
+                addr: "192.0.2.201:4048".into(),
                 led_count: 1100,
                 pins: 22,
                 leds_per_pin: 50,
@@ -674,7 +674,7 @@ IP address       HW type     Flags       HW address            Mask     Device
             },
             OutputConfig {
                 name: "Pico 2".into(),
-                addr: "192.168.29.202:4048".into(),
+                addr: "192.0.2.202:4048".into(),
                 led_count: 1100,
                 pins: 22,
                 leds_per_pin: 50,
@@ -686,7 +686,7 @@ IP address       HW type     Flags       HW address            Mask     Device
             },
         ];
         let moved = DiscoveredPico {
-            ip: "192.168.29.155".into(),
+            ip: "192.0.2.155".into(),
             mac: "02:00:00:28:11:02".into(),
             node_id: 2,
             configured: false,
@@ -701,7 +701,7 @@ IP address       HW type     Flags       HW address            Mask     Device
             PicoNodeStatus { idx: 1, online: false, ip_conflict: true, ..Default::default() },
         ];
         assert!(reconcile_discovered_outputs(&mut cfg, &[moved, b], &nodes));
-        assert_eq!(cfg.outputs[1].addr, "192.168.29.155:4048"); // Pico-2 moved cleanly!
+        assert_eq!(cfg.outputs[1].addr, "192.0.2.155:4048"); // Pico-2 moved cleanly!
         assert_eq!(cfg.outputs.len(), 3); // Pico-3 auto-added!
         assert_eq!(cfg.outputs[2].name, "Pico 3");
         assert_eq!(cfg.outputs[2].led_count, 1200); // 8 * 150!
