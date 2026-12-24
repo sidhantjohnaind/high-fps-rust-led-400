@@ -1620,6 +1620,7 @@
         </div>
 
         <div id="chain-group-bar" class="chip-row" style="margin-top:0;margin-bottom:0.4rem"></div>
+        <div id="chain-group-cfg" class="hidden" style="margin-bottom:0.55rem;padding:0.5rem 0.65rem;border-radius:var(--r-md);background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.22);display:flex;flex-wrap:wrap;align-items:center;gap:0.55rem"></div>
         <div id="chain-tabs" class="chip-row" style="margin-top:0"></div>
 
         <div class="row" style="margin-bottom:0.75rem;padding:0.65rem;border-radius:var(--r-md);background:var(--well);border:1px solid var(--line)">
@@ -2070,6 +2071,7 @@ let favFx = JSON.parse(localStorage.getItem('hfrl_fav_fx') || '[9,32,51,42,209,2
 let pinNames = JSON.parse(localStorage.getItem('hfrl_pin_names') || '{}');
 let allPinGpios = [];
 let chains = [{ name: 'Chain 1', group: '', pins: [] }];
+let chainGroups = [];
 try { localStorage.removeItem('hfrl_chains'); } catch (_) {}
 let activeChainIdx = 0;
 let activeChainGroup = '__all__';
@@ -4019,6 +4021,12 @@ function restoreChainsFromServer(mapObj) {
         label: p.label || pinDisplayLabel(+p.ch || 0)
       }))
     }));
+    chainGroups = Array.isArray(cfg.chain_groups) ? cfg.chain_groups.map(g => ({
+      name: (g.name || '').trim(),
+      mode: (g.mode === 'parallel' || g.mode === '2d') ? g.mode : 'series',
+      shift: Math.max(0, +g.shift || 0),
+      serpentine: Boolean(g.serpentine)
+    })).filter(g => g.name) : [];
     activeChainIdx = 0;
     mergePins = chains[0].pins;
     const nameIn = document.getElementById('chain-name-in');
@@ -4212,6 +4220,40 @@ function renderMergeList() {
     }
   }
 
+  // Render inline Group Layout Controls when a named group is selected
+  const gCfgEl = document.getElementById('chain-group-cfg');
+  if (gCfgEl) {
+    if (activeChainGroup === '__all__' || activeChainGroup === '__none__' || !groupNames.includes(activeChainGroup)) {
+      gCfgEl.classList.add('hidden');
+      gCfgEl.innerHTML = '';
+    } else {
+      const gName = activeChainGroup;
+      const gd = ensureGroupDef(gName);
+      const members = chains.filter(c => (c.group || '').trim() === gName);
+      const memLens = members.map(c => c.pins.reduce((s, p) => s + (+p.cnt || 0), 0));
+      const maxLen = memLens.reduce((m, v) => Math.max(m, v), 0);
+      const sumLen = memLens.reduce((a, b) => a + b, 0);
+      const lckAll = members.length > 0 && members.every(c => c.locked);
+      const summary = gd.mode === 'parallel'
+        ? `${members.length} chain${members.length>1?'s':''} · ${maxLen} logical LEDs (parallel${gd.shift?`, shift ${gd.shift}`:''})`
+        : gd.mode === '2d'
+          ? `${members.length} rows × ${maxLen} cols = ${members.length * maxLen} LEDs (2D${gd.serpentine?', serpentine':''})`
+          : `${members.length} chain${members.length>1?'s':''} · ${sumLen} LEDs (series)`;
+      const qName = JSON.stringify(gName).replace(/"/g, '&quot;');
+      gCfgEl.classList.remove('hidden');
+      gCfgEl.innerHTML = `
+        <strong style="font-size:0.78rem;color:#38bdf8">▦ Group: ${gName}</strong>
+        <button class="btn btn-sm ${gd.mode==='series'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'series')">⇄ Series</button>
+        <button class="btn btn-sm ${gd.mode==='parallel'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'parallel')">∥ Parallel</button>
+        <button class="btn btn-sm ${gd.mode==='2d'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'2d')">▦ 2D Matrix</button>
+        ${gd.mode==='parallel'?`<label class="fld-label" style="font-size:0.68rem;gap:0.25rem">Shift <input class="inp mono" type="number" min="0" max="400" value="${gd.shift||0}" ${lckAll?'disabled':''} style="width:58px;padding:0.16rem 0.3rem;font-size:0.72rem" onchange="setGroupShift(${qName},this.value)"></label>`:''}
+        ${gd.mode==='2d'?`<label class="fld-label" style="font-size:0.68rem;cursor:pointer;gap:0.25rem"><input class="sw" type="checkbox" ${gd.serpentine?'checked':''} ${lckAll?'disabled':''} onchange="setGroupSerpentine(${qName},this.checked)"> Serpentine</label>`:''}
+        <button class="btn btn-sm ${lckAll?'btn-amber':''}" onclick="toggleGroupLock(${qName},event)">${lckAll?'🔓 Unlock Group':'🔒 Lock Group'}</button>
+        <span class="mono dim" style="font-size:0.7rem;margin-left:auto">${summary}</span>
+      `;
+    }
+  }
+
   document.getElementById('chain-tabs').innerHTML = chains.map((c, i) => ({ c, i }))
     .filter(({ c }) => {
       if (activeChainGroup === '__all__') return true;
@@ -4289,6 +4331,33 @@ function renderMergeList() {
     </div>`
   ).join('') || `<div class="list-item muted">No pins in <strong>${chains[activeChainIdx].name}</strong> yet.</div>`;
 }
+function ensureGroupDef(name) {
+  const n = (name || '').trim();
+  let gd = chainGroups.find(g => g.name === n);
+  if (!gd) {
+    gd = { name: n, mode: 'series', shift: 0, serpentine: false };
+    chainGroups.push(gd);
+  }
+  return gd;
+}
+function setGroupMode(name, mode) {
+  const gd = ensureGroupDef(name);
+  gd.mode = (mode === 'parallel' || mode === '2d') ? mode : 'series';
+  setChainsDirty(true, `Group "${name}" → ${gd.mode} — click Save & Apply`);
+  renderMergeList();
+}
+function setGroupShift(name, val) {
+  const gd = ensureGroupDef(name);
+  gd.shift = Math.max(0, Math.min(400, Math.round(+val || 0)));
+  setChainsDirty(true, `Group "${name}" shift=${gd.shift} — click Save & Apply`);
+  renderMergeList();
+}
+function setGroupSerpentine(name, checked) {
+  const gd = ensureGroupDef(name);
+  gd.serpentine = Boolean(checked);
+  setChainsDirty(true, `Group "${name}" serpentine=${gd.serpentine?'ON':'OFF'} — click Save & Apply`);
+  renderMergeList();
+}
 async function applyMergedMap() {
   const mapEl = document.getElementById('map-json');
   let curMap = {};
@@ -4313,6 +4382,12 @@ async function applyMergedMap() {
         label: p.label || pinDisplayLabel(+p.ch || 0)
       }))
     })),
+    chain_groups: chainGroups.filter(g => chains.some(c => (c.group || '').trim() === g.name)).map(g => ({
+      name: g.name,
+      mode: (g.mode === 'parallel' || g.mode === '2d') ? g.mode : 'series',
+      shift: Math.max(0, Math.round(+g.shift || 0)),
+      serpentine: Boolean(g.serpentine)
+    })),
     matrix_2d: curMap.matrix_2d || null
   };
   try {
@@ -4328,6 +4403,13 @@ async function applyMergedMap() {
       return;
     }
     cfg.chains = res.chains || [];
+    cfg.chain_groups = res.chain_groups || [];
+    chainGroups = cfg.chain_groups.map(g => ({
+      name: (g.name || '').trim(),
+      mode: (g.mode === 'parallel' || g.mode === '2d') ? g.mode : 'series',
+      shift: Math.max(0, +g.shift || 0),
+      serpentine: Boolean(g.serpentine)
+    }));
     cfg.segments = res.segments || cfg.segments;
     cfg.outputs = res.outputs || cfg.outputs;
     if (res.ledmap) {

@@ -1704,6 +1704,7 @@ async fn post_chains(
         Json(json!({
             "ok": true,
             "chains": cfg.chains,
+            "chain_groups": cfg.chain_groups,
             "segments": cfg.segments,
             "outputs": cfg.outputs,
             "ledmap": new_ledmap,
