@@ -236,9 +236,9 @@ pub struct EngineConfig {
 
 fn default_target_fps() -> u32 { 400 }
 fn default_true() -> bool { true }
-fn default_tz_mins() -> i16 { 330 } // IST (UTC+05:30)
-fn default_lat() -> f32 { 28.6139 }
-fn default_lon() -> f32 { 77.2090 }
+fn default_tz_mins() -> i16 { 0 } // UTC (set local offset in UI or cfg.json, e.g. IST = 330)
+fn default_lat() -> f32 { 0.0 }
+fn default_lon() -> f32 { 0.0 }
 
 impl Default for EngineConfig {
     fn default() -> Self {

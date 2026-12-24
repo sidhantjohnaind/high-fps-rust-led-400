@@ -1760,7 +1760,7 @@ mod tests {
         cfg.outputs = vec![
             OutputConfig {
                 name: "Pico 1".into(),
-                addr: "192.168.29.85:4048".into(),
+                addr: "192.0.2.10:4048".into(),
                 led_count: 3300,
                 pins: 22,
                 leds_per_pin: 150,
@@ -1772,7 +1772,7 @@ mod tests {
             },
             OutputConfig {
                 name: "Pico 2".into(),
-                addr: "192.168.29.128:4048".into(),
+                addr: "192.0.2.20:4048".into(),
                 led_count: 600,
                 pins: 5,
                 leds_per_pin: 200,

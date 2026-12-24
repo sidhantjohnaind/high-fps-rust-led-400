@@ -41,6 +41,13 @@ if(DEFINED PICO_NODE_ID)
     target_compile_definitions(ws2811_pico_ddp PRIVATE PICO_NODE_ID=${PICO_NODE_ID})
 endif()
 
+# Optional fallback static IPv4 when DHCP is unavailable (default: 192.168.1.(200+node_id), gw 192.168.1.1)
+foreach(var STATIC_IP_A STATIC_IP_B STATIC_IP_C STATIC_GW_D)
+    if(DEFINED ${var})
+        target_compile_definitions(ws2811_pico_ddp PRIVATE ${var}=${${var}})
+    endif()
+endforeach()
+
 if(DEFINED NUM_CHANNELS)
     target_compile_definitions(ws2811_pico_ddp PRIVATE NUM_CHANNELS=${NUM_CHANNELS})
 endif()

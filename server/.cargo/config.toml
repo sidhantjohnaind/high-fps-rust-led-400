@@ -1,3 +1,4 @@
-[target.x86_64-unknown-linux-musl]
-linker = "rust-lld"
-rustflags = ["-C", "target-cpu=silvermont", "-C", "target-feature=+sse4.1,+sse4.2"]
+# Keep builds portable across x86_64/ARM Linux hosts.
+# For low-power Intel Atom x5-Z8350 (e.g. Wyse 3040) musl builds, pass flags explicitly:
+#   RUSTFLAGS="-C target-cpu=silvermont -C target-feature=+sse4.1,+sse4.2" \
+#     cargo build --release --target x86_64-unknown-linux-musl
