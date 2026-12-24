@@ -1,0 +1,20 @@
+[Unit]
+Description=WS2811 400 FPS Outdoor LED Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ws2811
+Environment=WS2811_PORT=3000
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE
+ExecStartPre=+/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g"; done; [ -w /sys/module/drm_kms_helper/parameters/poll ] && echo N > /sys/module/drm_kms_helper/parameters/poll || true'
+ExecStart=/opt/ws2811/ws2811-server
+Restart=always
+RestartSec=2
+Nice=-10
+LimitRTPRIO=99
+TimerSlackNSec=1
+
+[Install]
+WantedBy=multi-user.target

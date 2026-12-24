@@ -1,0 +1,24 @@
+# Rust build artifacts
+target/
+server/target/
+
+# CMake / RP2040 firmware build artifacts
+firmware/build/
+firmware/build_linux/
+firmware/build_selftest/
+*.elf
+*.bin
+*.hex
+*.uf2
+*.map
+*.dis
+
+# Runtime data & backups
+server/data/
+data/
+*.bak
+*.tmp
+
+# OS / editor
+.DS_Store
+Thumbs.db
