@@ -1,0 +1,21 @@
+; Parallel 22-channel WS2811 driver at 781.25 kHz (1.28 us per bit, 10m-cable-safe)
+; Pulls word into X while all pins are LOW so PIO stalls safely LOW between frames.
+; Uses `mov pins, ...` with `out_base = 0`: only GPIOs with FUNCSEL=PIO0 are driven,
+; leaving SPI0 pins (GP16..19) untouched.
+;
+; Set clkdiv = sys_clk / 12_500_000.0f (exact integer div = 10 at 125 MHz -> 80 ns/cycle):
+;   16 cycles = 1.28 us per bit
+;     T0H = 4 cycles  (320 ns)
+;     T1H = 9 cycles  (720 ns)
+;     T1L = 7 cycles  (560 ns)
+;     T0L = 12 cycles (960 ns)
+
+.program ws2811_parallel
+
+.wrap_target
+    pull block          ; 1 cycle LOW (stalls safely LOW between frames)
+    mov x, osr          ; 1 cycle LOW (latch 32-bit GPIO bit-plane word into X)
+    mov pins, ~null [3] ; 4 cycles HIGH (T0H = 320 ns)
+    mov pins, x     [4] ; 5 cycles data (T1H = 4+5 = 9 cycles = 720 ns)
+    mov pins, null  [4] ; 5 cycles LOW  (total: 1+1+4+5+5 = 16 cycles = 1.28 us)
+.wrap
