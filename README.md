@@ -88,19 +88,31 @@ Leaves `GP16..19` free for SPI0 (W5500) and avoids internal `GP23`, `GP24`, `GP2
 | `ch 6` | `GP6` | `ch 14` | `GP14` | | |
 | `ch 7` | `GP7` | `ch 15` | `GP15` | | |
 
-### 4. Power Rail & Level Shifting (`3.3V` → `~5V`)
-- **Logic / Strip Reference Rail:** `5.2V` (safe for WS2811, Pico `VSYS`, W5500 `5V`, and `74HCT244` / `SN75174`). Never exceed `5.5V` on WS2811 `DIN`.
-- **Recommended Buffer:** `74HCT244` or `74AHCT244` (`2.0V` TTL input threshold) powered directly at `5.2V` with **0 diodes**.
-- **Alternative (standard `74HC244`):** CMOS `0.7×VCC` threshold requires dropping `VCC` below `4.7V` using 2× `0.3V` Schottky diodes in series:
+### 4. Power Rail & Booster / Level-Shifter IC Guide (`3.3V` → `~5V`)
+- **Logic / Strip Reference Rail:** `5.2V` (safe for WS2811, Pico `VSYS`, W5500 `5V`, and `74HCT244` / `SN75174`). Never send `> 5.5V` to WS2811 `DIN` (exceeds `VDD + 0.5V` and can destroy the first pixel).
+- **12V / 24V LED strips:** still use `3.3V → 5V` level shifting on the **data** line only. Tie strip `GND` and controller signal `GND` together.
+- **How many ICs for 22 channels?** Octal buffers (`244` / `245`) have **8 channels per IC** → **3× ICs** cover all 22 GPIOs (8 + 8 + 6; tie unused inputs to `GND`).
 
+| Booster IC | Channels / IC | Supply (`VCC`) | `3.3V` Input Threshold | Best For |
+|---|---|---|---|---|
+| **`74HCT244` / `74AHCT244`** *(Recommended)* | 8 | `5.0V – 5.2V` (0 diodes) | `2.0V` (TTL — ideal for Pico) | Direct drop-in, clean `5.2V` drive up to `10 m` |
+| **`74HCT245` / `74AHCT245`** | 8 | `5.0V – 5.2V` (0 diodes) | `2.0V` (TTL) | Same as `244`; tie `DIR` pin to `VCC` (A → B) |
+| **`74HCT125` / `74AHCT125`** | 4 | `5.0V – 5.2V` (0 diodes) | `2.0V` (TTL) | Small builds / 6 ICs for 22 ch; tie `OE` to `GND` |
+| **`74HC244`** *(CMOS fallback)* | 8 | **`~4.6V`** (2× `0.3V` Schottky diodes from `5.2V`) | `0.7 × VCC` (`3.22V` at `4.6V`) | Works only with diode drop + `1 kΩ` preload |
+| **`SN75174` (TX) + `SN75175` / `MAX485` (RX)** | 4 diff pairs | `5.0V – 5.2V` | `2.0V` (TTL) | **`10 m – 100+ m`** RS-422 differential CAT5/6 runs |
+
+> **Important IC Wiring Notes:**
+> - **Tie Output Enable (`1OE` / `2OE`) to `GND`** on `74HCT244` / `74HC244` / `74HCT245` / `74HCT125` (active-LOW; floating `OE` causes dead or flickering outputs).
+> - **Put a `100 nF` ceramic decoupling cap** directly across every IC's `VCC`–`GND` pins (plus `10 µF` bulk cap per board for 400 FPS multi-channel switching spikes).
+> - **Avoid slow I2C bidirectional shifters** (`BSS138` MOSFET modules) — their pull-up rise time distorts `800 kHz` pulses over cables.
+
+**`74HC244` Diode-Drop Schematic (only needed for `HC`, NOT `HCT`/`AHCT`):**
 ```text
 5.2V ──▶|──▶|──┬──▶ 74HC244 VCC (Pin 20)  [~4.6V]
      (2x 0.3V) ├──[ 1 kΩ ]──▶ GND         (preload so diodes hold full drop)
                ├──|| 10 µF ──▶ GND        (bulk switching spike decoupling)
                └──|| 100 nF ─▶ GND        (HF decoupling right at Pin 20)
 ```
-
-- **12V / 24V LED strips:** still use `3.3V → 5V` level shifting on the **data** line. Connect strip power `GND` and controller signal `GND` together.
 
 ### 5. Cable Distance & Series Resistor Guidelines (@ 800 kHz)
 
@@ -113,6 +125,36 @@ Leaves `GP16..19` free for SPI0 (W5500) and avoids internal `GP23`, `GP24`, `GP2
 | `10 m – 100+ m` | **RS-422 differential** (`SN75174` TX → twisted pair → `SN75175`/`MAX485` RX) | `120 Ω` termination across A/B at receiver + `33–68 Ω` to first `DIN` |
 
 > **Critical Ground Rule:** Always pair each data wire with a dedicated signal `GND` twisted with it. Never route heavy LED strip `V-` return current through thin CAT5/6 signal ground.
+
+---
+
+## LED Count vs. FPS (and How One Long Chain Affects Total FPS)
+
+All 22 GPIOs on a Pico transmit **in parallel simultaneously** via PIO0 + DMA (`1.28 µs/bit` × `24 bits` = **`30.72 µs/LED`** + **`320 µs` reset latch**). Auto Max FPS in the Web UI (`calcAutoMaxFps`) is limited by the **slower** of two ceilings:
+
+1. **Wire limit (longest single pin):** `floor(1,000,000 / (longest_pin_leds × 30.72 + 320))`
+2. **W5500 SPI limit (total LEDs on that Pico):** `floor(1,800,000 / (pico_total_leds × 3))` *(~600k LED updates/sec per Pico at 25 MHz SPI)*
+3. **Engine cap:** `400 FPS` max
+
+| Longest Pin Length | Wire Time / Frame | Max Wire FPS | 22 Equal Pins (Total LEDs/Pico) | Real FPS *(incl. W5500 SPI cap)* |
+|---|---|---|---|---|
+| `50` LEDs/pin | `1,856 µs` | `538 FPS` → **`400`** | `1,100` LEDs | **`400 FPS`** |
+| `60` LEDs/pin | `2,163 µs` | `462 FPS` → **`400`** | `1,320` LEDs | **`400 FPS`** |
+| `100` LEDs/pin | `3,392 µs` | **`294 FPS`** | `2,200` LEDs | **`272 FPS`** *(SPI cap)* |
+| `150` LEDs/pin | `4,928 µs` | **`202 FPS`** | `3,300` LEDs | **`181 FPS`** *(SPI cap)* |
+| `200` LEDs/pin | `6,464 µs` | **`154 FPS`** | `4,400` LEDs | **`136 FPS`** *(SPI cap)* |
+| `250` LEDs/pin | `8,000 µs` | **`125 FPS`** | `5,500` LEDs | **`109 FPS`** *(SPI cap)* |
+| `300` LEDs/pin | `9,536 µs` | **`104 FPS`** | `6,600` LEDs | **`90 FPS`** *(SPI cap)* |
+| `350` LEDs/pin | `11,072 µs` | **`90 FPS`** | `7,700` LEDs | **`77 FPS`** *(SPI cap)* |
+| `400` LEDs/pin *(max)* | `12,608 µs` | **`79 FPS`** | `8,800` LEDs | **`68 FPS`** *(SPI cap)* |
+
+### Why One Long Chain Slows Down the Whole Pico
+Because every pin shares **one PIO0 state machine** clocking out 32-bit GPIO bit-planes together, every frame waits for the **single longest active pin** (`active_max_leds_per_ch()`):
+
+- **Example A (balanced):** `21` pins × `50` LEDs + `1` pin × `50` LEDs = `1,100` LEDs → **`400 FPS`**.
+- **Example B (one long pin):** `21` pins × `50` LEDs + **`1` pin × `300` LEDs** = `1,350` LEDs → **ALL 22 pins drop to `104 FPS`!**
+- **Best practice:** split long runs across **multiple GPIOs** (and chain them end-to-end in software with the **Virtual Strip Builder**) or move the longest strip onto a **second Pico** so the whole installation stays fast.
+- *(Using variable per-pin lengths saves **W5500 Ethernet/SPI bytes** because short pins don't send wasted padding pixels — only the PIO wire time waits on the longest pin.)*
 
 ---
 
