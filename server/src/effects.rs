@@ -989,7 +989,7 @@ pub fn render_effect_pixel(
             let (mx, my) = matrix.unwrap_or((idx % 16, idx / 16));
             let bin = mx % 16;
             let amp = audio.fft_bins[bin];
-            let faded = amp.saturating_sub((my * 6) as u8);
+            let faded = amp.saturating_sub(my.saturating_mul(6).min(255) as u8);
             palette.sample(faded)
         }
         70 => {
@@ -1007,7 +1007,7 @@ pub fn render_effect_pixel(
             // Audio Freq Hue
             let bass = audio.fft_bins[1] as u16;
             let treble = audio.fft_bins[12] as u16;
-            let hue = ((bass.saturating_sub(treble) + 128) & 0xFF) as u8;
+            let hue = ((bass as i16 - treble as i16 + 128).rem_euclid(256)) as u8;
             hsv_to_rgb(hue, 255, audio.volume_smth)
         }
         72 => {
@@ -1497,7 +1497,7 @@ pub fn render_effect_pixel(
                 136 => {
                     // Blurz (smooth decaying FFT trails across 2D rows)
                     let bin = ((mx * 16) / 50).min(15);
-                    let fade = 255u8.saturating_sub((my * 6) as u8);
+                    let fade = 255u8.saturating_sub(my.saturating_mul(6).min(255) as u8);
                     lerp_rgb([0, 0, 0], palette.sample((bin * 16) as u8), ((audio.fft_bins[bin] as u16 * fade as u16) >> 8) as u8)
                 }
                 _ => {

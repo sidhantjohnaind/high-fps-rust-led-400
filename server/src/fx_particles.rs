@@ -710,7 +710,7 @@ impl ParticleSystem2D {
     /// Spray emitter for flames (particle TTL depends on source TTL).
     pub fn flame_emit(&mut self, emitter: PsSource, rng: &mut u64) {
         let idx = self.spray_emit(emitter, rng);
-        if idx > 0 {
+        if idx >= 0 {
             let ui = idx as usize;
             self.particles[ui].ttl = self.particles[ui].ttl.saturating_add(emitter.source.ttl);
         }
@@ -759,14 +759,16 @@ impl ParticleSystem2D {
                     hard_radius = if adv.size > 0 {
                         PS_P_MINHARDRADIUS + (((adv.size as u32) * 52) >> 6)
                     } else {
-                        PS_P_MINHARDRADIUS >> 1
+                        PS_P_MINHARDRADIUS
                     };
-                    self.particle_hard_radius = hard_radius;
                 }
             }
 
             let hr = hard_radius as i32;
-            if opts.bounce_y && (new_y < hr || (new_y > self.max_y - hr && !opts.use_gravity)) {
+            let upward_grav = opts.use_gravity && self.gforce < 0;
+            let bounce_top = new_y < hr && !upward_grav;
+            let bounce_bot = new_y > self.max_y - hr && (!opts.use_gravity || upward_grav);
+            if opts.bounce_y && (bounce_top || bounce_bot) {
                 self.bounce(
                     &mut part.vy,
                     &mut part.vx,
@@ -779,7 +781,8 @@ impl ParticleSystem2D {
 
             if !check_bounds_and_wrap(&mut new_y, self.max_y, render_radius, opts.wrap_y) {
                 part_flags.outofbounds = true;
-                if opts.kill_out_of_bounds && (new_y < 0 || !opts.use_gravity) {
+                let falling_out = (upward_grav && new_y > self.max_y) || (!upward_grav && new_y < 0);
+                if opts.kill_out_of_bounds && (falling_out || !opts.use_gravity) {
                     part.ttl = 0;
                 }
             }
@@ -870,7 +873,13 @@ impl ParticleSystem2D {
         }
 
         if advsize.grow {
-            if newsize < advsize.maxsize as i32 {
+            if newsize >= advsize.maxsize as i32 {
+                advsize.grow = false;
+                newsize = advsize.maxsize as i32;
+                if advsize.pulsate {
+                    advsize.shrink = true;
+                }
+            } else {
                 newsize += increment as i32;
                 if newsize >= advsize.maxsize as i32 {
                     advsize.grow = false;
@@ -880,8 +889,7 @@ impl ParticleSystem2D {
                     }
                 }
             }
-        } else if advsize.shrink && newsize > advsize.minsize as i32 {
-            newsize -= increment as i32;
+        } else if advsize.shrink {
             if newsize <= advsize.minsize as i32 {
                 if advsize.minsize == 0 {
                     return false;
@@ -890,6 +898,18 @@ impl ParticleSystem2D {
                 newsize = advsize.minsize as i32;
                 if advsize.pulsate {
                     advsize.grow = true;
+                }
+            } else {
+                newsize -= increment as i32;
+                if newsize <= advsize.minsize as i32 {
+                    if advsize.minsize == 0 {
+                        return false;
+                    }
+                    advsize.shrink = false;
+                    newsize = advsize.minsize as i32;
+                    if advsize.pulsate {
+                        advsize.grow = true;
+                    }
                 }
             }
         }
@@ -1335,10 +1355,10 @@ impl ParticleSystem2D {
         let rx_pixels = rx_subpixel >> PS_P_RADIUS_SHIFT;
         let ry_pixels = ry_subpixel >> PS_P_RADIUS_SHIFT;
 
-        let x_min = x_center - rx_pixels;
-        let x_max = x_center + rx_pixels;
-        let y_min = y_center - ry_pixels;
-        let y_max = y_center + ry_pixels;
+        let x_min = x_center - rx_pixels - 1;
+        let x_max = x_center + rx_pixels + 1;
+        let y_min = y_center - ry_pixels - 1;
+        let y_max = y_center + ry_pixels + 1;
 
         let matrix_x = (max_x_pixel + 1).max(1);
         let matrix_y = (max_y_pixel + 1).max(1);
@@ -1526,6 +1546,9 @@ impl ParticleSystem2D {
 
         let dot_product = dx as i64 * rel_vx as i64 + dy as i64 * rel_vy as i64;
 
+        if distance_squared >= coll_dist_sq as i64 {
+            return;
+        }
         if dot_product < 0 {
             let surface_hardness = collision_hardness.max(PS_P_MINSURFACEHARDNESS >> 1) as i64;
             let impulse = ((((-dot_product) << 15) / distance_squared) * surface_hardness) >> 8;
@@ -2018,12 +2041,11 @@ impl ParticleSystem1D {
             if self.per_particle_size {
                 if let Some(adv) = advanced_properties {
                     render_radius = PS_P_HALFRADIUS_1D - 1 + adv.size as i32;
-                    hard_radius = if adv.size > 1 {
+                    hard_radius = if adv.size > 0 {
                         PS_P_MINHARDRADIUS_1D + (((adv.size as u32) * 52) >> 6)
                     } else {
-                        PS_P_MINHARDRADIUS_1D >> 1
+                        PS_P_MINHARDRADIUS_1D
                     };
-                    self.particle_hard_radius = hard_radius;
                 }
             }
 
@@ -2057,7 +2079,7 @@ impl ParticleSystem1D {
                     if opts.use_gravity {
                         let max4 = self.max_x.saturating_mul(4);
                         if part_flags.reversegrav {
-                            if new_x < 0 || new_x > max4 {
+                            if new_x > self.max_x.saturating_sub(max4) && new_x < self.max_x {
                                 kill_this = false;
                             }
                         } else if new_x > 0 && new_x < max4 {
@@ -2160,8 +2182,8 @@ impl ParticleSystem1D {
             let mut base_rgb = env.color_from_palette(p.hue, nowrap);
             if let Some(adv) = self.adv_part_props.as_ref() {
                 if i < adv.len() && adv[i].sat < 255 {
-                    let (h, _s, v) = rgb2hsv(base_rgb);
-                    base_rgb = hsv2rgb_spectrum(h, adv[i].sat, v);
+                    let (h, s, v) = rgb2hsv(base_rgb);
+                    base_rgb = hsv2rgb_spectrum(h, s.min(adv[i].sat), v);
                 }
             }
             let gamma_bri = gamma8(brightness);
@@ -2181,8 +2203,13 @@ impl ParticleSystem1D {
 
         let bg_color = env.colors[1];
         if bg_color > 0 {
+            let bg_scale = if self.motion_blur != 0 {
+                255u8.saturating_sub(self.motion_blur)
+            } else {
+                255
+            };
             for px in &mut env.pixels[..len] {
-                *px = fast_color_scale_add_ps(*px, bg_color, 255);
+                *px = fast_color_scale_add_ps(*px, bg_color, bg_scale);
             }
         }
     }
@@ -2208,7 +2235,7 @@ impl ParticleSystem1D {
             if x >= 0 && x <= max_x_pixel {
                 let ux = x as usize;
                 if ux < pixels.len() {
-                    pixels[ux] = fast_color_scale_add_ps(pixels[ux], color, brightness);
+                    pixels[ux] = fast_color_scale_add_ps(pixels[ux], color, gamma8inv(brightness));
                 }
             }
             return;
@@ -2307,7 +2334,7 @@ impl ParticleSystem1D {
             };
             let ux = render_x as usize;
             if ux < pixels.len() {
-                pixels[ux] = fast_color_scale_add_ps(pixels[ux], color, pixel_brightness);
+                pixels[ux] = fast_color_scale_add_ps(pixels[ux], color, gamma8inv(pixel_brightness));
             }
         }
     }
@@ -2319,19 +2346,16 @@ impl ParticleSystem1D {
         }
         let collision_distance = self.particle_hard_radius << 1;
         let use_per_size = self.per_particle_size && self.adv_part_props.is_some();
-        let mut check_dist_sq: u64 = if use_per_size {
-            (2 * PS_P_MAXSPEED).max((512 * 52) >> 6) as u64
+        let max_cd = if use_per_size {
+            (PS_P_MINHARDRADIUS_1D * 2) + ((510 * 52) >> 6)
         } else {
-            (2 * PS_P_MAXSPEED).max(collision_distance as i32) as u64
+            collision_distance
         };
-        check_dist_sq = check_dist_sq.saturating_mul(check_dist_sq);
+        let reach = max_cd as i32 + 2 * PS_P_MAXSPEED;
+        let check_dist_sq: u64 = (reach as u64).saturating_mul(reach as u64);
 
         let mut bin_width = 64 * PS_P_RADIUS_1D;
-        let overlap = if use_per_size {
-            512i32
-        } else {
-            collision_distance as i32 + 2 * PS_P_MAXSPEED
-        };
+        let overlap = reach;
 
         let max_bin_particles = ((used + 1) / 4).max(50);
         if self.bin_indices.capacity() < max_bin_particles {
@@ -2411,7 +2435,7 @@ impl ParticleSystem1D {
                 collision_distance = (PS_P_MINHARDRADIUS_1D * 2) + (((s1 + s2) * 52) >> 6);
                 let mass1 = PS_P_RADIUS_1D as u32 + s1;
                 let mass2 = PS_P_RADIUS_1D as u32 + s2;
-                let totalmass = (mass1 + mass2).saturating_sub(2).max(1);
+                let totalmass = (mass1 + mass2).max(1);
                 massratio1 = ((mass2 << 8) / totalmass) as i32;
                 massratio2 = ((mass1 << 8) / totalmass) as i32;
             }

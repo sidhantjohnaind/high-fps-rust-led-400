@@ -612,8 +612,10 @@ fn mode_particlefire(ctx: &mut SegFxCtx<'_>) {
     let var_lim = (2 + (firespeed >> 4)).min(u16::MAX as u32) as u16;
 
     for i in 0..num_flames {
-        if (ctx.state.call & 1) != 0 && ps.sources[i].source.ttl > 0 {
-            ps.sources[i].source.ttl -= 1;
+        if ps.sources[i].source.ttl > 0 {
+            if (ctx.state.call & 1) != 0 {
+                ps.sources[i].source.ttl -= 1;
+            }
         } else {
             let x = (ps.max_x >> 1) - (spread >> 1) as i32
                 + rand32_lim(&mut ctx.state.rng, spread) as i32;
@@ -837,7 +839,8 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
             }
         }
         if emit_particles == 0 {
-            src.source.y = 1000;
+            src.source.y = ps.max_y.saturating_add(1000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            src.source.ttl = 0;
         }
         ps.sources[j] = src;
     }
@@ -1016,12 +1019,10 @@ fn mode_particleperlin(ctx: &mut SegFxCtx<'_>) {
         let base_height = perlin8_3d(xnoise, ynoise, z);
         ps.particles[i].hue = base_height;
         if apply_slope {
-            let xslope = (base_height as i32)
-                .wrapping_add(perlin8_3d(xnoise.wrapping_sub(10), ynoise, z) as i32)
-                as i8;
-            let yslope = (base_height as i32)
-                .wrapping_add(perlin8_3d(xnoise, ynoise.wrapping_sub(10), z) as i32)
-                as i8;
+            let xslope = (base_height as i32 - perlin8_3d(xnoise.wrapping_sub(10), ynoise, z) as i32)
+                .clamp(-127, 127) as i8;
+            let yslope = (base_height as i32 - perlin8_3d(xnoise, ynoise.wrapping_sub(10), z) as i32)
+                .clamp(-127, 127) as i8;
             ps.apply_force_idx(i, xslope, yslope);
         }
     }
@@ -1582,7 +1583,8 @@ fn mode_particlespray(ctx: &mut SegFxCtx<'_>) {
         src.min_life = 30;
         let interval = 11u32.saturating_sub(vol_smth / 25).max(1);
         if ctx.state.call % 20 == 0 || ctx.state.call % interval == 0 {
-            src.max_life = ((vol_smth >> 1) + (ctx.intensity as u32 >> 1)) as u16;
+            src.max_life = ((vol_smth >> 1) + (ctx.intensity as u32 >> 1))
+                .max(src.min_life as u32) as u16;
             src.var = (1 + ((vol_raw * ctx.speed as u32) >> 12)).min(127) as i8;
             let emit_speed = ((ctx.speed as u32 >> 2) + (vol_raw >> 3)) as i32;
             src.source.hue = src.source.hue.wrapping_add((vol_smth / 30) as u8);
@@ -2229,7 +2231,7 @@ fn mode_particle_pinball(ctx: &mut SegFxCtx<'_>) {
 
     ps.update_system(ctx.len);
     ps.set_gravity(map_i32(ctx.c3.min(31) as i32, 0, 31, 0, 8) as i8);
-    ps.set_bounce(ctx.c3 != 0);
+    ps.set_bounce(true);
     ps.set_motion_blur(ctx.c2);
     ps.enable_particle_collisions(ctx.o1, 255);
     ps.set_color_by_position(ctx.o3);
@@ -2249,6 +2251,7 @@ fn mode_particle_pinball(ctx: &mut SegFxCtx<'_>) {
         .wrapping_add(ctx.intensity as u16)
         .wrapping_add(ctx.o2 as u16)
         .wrapping_add(ctx.c1 as u16)
+        .wrapping_add(ctx.c3 as u16)
         .wrapping_add(used as u16);
     let update_balls = ctx.state.aux1 != settings_sum;
     if update_balls {
@@ -3370,8 +3373,8 @@ fn mode_particle_fire_1d(ctx: &mut SegFxCtx<'_>) {
             src.max_life = 200u16
                 .saturating_add(ctx.intensity as u16)
                 .saturating_add((j as u16) << 3);
-            let sh = (2 + (j << 1)).min(31);
-            src.v = ((ctx.speed as u32) >> sh) as i8;
+            let sh = (j.saturating_sub(2)).min(6);
+            src.v = ((ctx.speed as u32) >> sh).max(1) as i8;
             ps.sources[j] = src;
             if emit_particles > 0 {
                 emit_particles -= 1;
@@ -3847,7 +3850,7 @@ fn mode_particle_springy(ctx: &mut SegFxCtx<'_>) {
 
     for i in 0..used {
         if ctx.c2 == 255 {
-            let speed_clr = ((ps.particles[i].vx.unsigned_abs() >> 2) << 4).min(240);
+            let speed_clr = (((ps.particles[i].vx.unsigned_abs() as u32) >> 2) << 4).min(240) as u8;
             ps.particles[i].hue = speed_clr;
         } else if ctx.c2 > 0 {
             ps.particles[i].hue = (i as u32).wrapping_mul((ctx.c2 >> 2) as u32) as u8;
