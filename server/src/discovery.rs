@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::UdpSocket;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -16,6 +16,25 @@ use crate::color::ColorOrder;
 
 pub const PICO_MAC_PREFIX: &str = "02:00:00:28:11:";
 pub const DISCOVERY_BEACON_PORT: u16 = 4049;
+
+fn status_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn matches_pico_node_name(name: &str, node_id: u8) -> bool {
+    let target = node_id.to_string();
+    for prefix in ["Pico-", "Pico "] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if let Some(after) = rest.strip_prefix(&target) {
+                if after.is_empty() || !after.as_bytes()[0].is_ascii_digit() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PicoNodeStatus {
@@ -258,16 +277,15 @@ pub fn reconcile_discovered_outputs(cfg: &mut EngineConfig, discovered: &[Discov
             continue;
         }
         // Check if a matching offline/conflict Pico-<node_id> output moved to this IP
-        let expected_tag = format!("Pico-{}", d.node_id);
         let moved_idx = cfg.outputs.iter().enumerate().find_map(|(idx, o)| {
-            let matches_name = o.name.starts_with(&expected_tag) || o.name.starts_with(&format!("Pico {}", d.node_id));
+            let matches_name = matches_pico_node_name(&o.name, d.node_id);
             let is_down = nodes.iter().find(|n| n.idx == idx).map(|n| !n.online).unwrap_or(false);
             if matches_name && is_down { Some(idx) } else { None }
         });
 
         // Check if this node_id is already online at another IP (never create duplicate Pico <id> entries)
         let already_online_same_node = cfg.outputs.iter().enumerate().any(|(idx, o)| {
-            let matches_name = o.name.starts_with(&expected_tag) || o.name.starts_with(&format!("Pico {}", d.node_id));
+            let matches_name = matches_pico_node_name(&o.name, d.node_id);
             let is_up = nodes.iter().find(|n| n.idx == idx).map(|n| n.online).unwrap_or(false);
             let same_id = nodes.iter().find(|n| n.idx == idx).and_then(|n| n.node_id) == Some(d.node_id);
             (same_id || matches_name) && is_up
@@ -502,11 +520,14 @@ pub async fn scan_subnet(
     config: &Arc<ArcSwap<EngineConfig>>,
     status_store: &Arc<ArcSwap<PicoStatusSnapshot>>,
 ) -> PicoStatusSnapshot {
-    let mut cur = (**status_store.load()).clone();
-    cur.scanning = true;
     let subnets = detect_local_prefixes();
-    cur.subnets = subnets.clone();
-    status_store.store(Arc::new(cur));
+    {
+        let _sg = status_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = (**status_store.load()).clone();
+        cur.scanning = true;
+        cur.subnets = subnets.clone();
+        status_store.store(Arc::new(cur));
+    }
 
     let sem = Arc::new(Semaphore::new(24));
     let mut set = JoinSet::new();
@@ -534,6 +555,7 @@ pub async fn scan_subnet(
             let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
             let mut updated = (**config.load()).clone();
             if reconcile_discovered_outputs(&mut updated, &snap.discovered, &snap.nodes) {
+                updated.apply_auto_fps();
                 config.store(Arc::new(updated.clone()));
                 let _ = save_atomic(Path::new("data/cfg.json"), &updated);
                 Some(updated)
@@ -547,7 +569,19 @@ pub async fn scan_subnet(
         }
     }
 
-    status_store.store(Arc::new(snap.clone()));
+    {
+        let _sg = status_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let latest = status_store.load();
+        for d in &latest.discovered {
+            if !snap.discovered.iter().any(|x| x.ip == d.ip && x.source == "beacon") && d.source == "beacon" {
+                snap.discovered.retain(|x| x.ip != d.ip);
+                snap.discovered.push(d.clone());
+            }
+        }
+        snap.discovered.sort_by_key(|d| d.node_id);
+        snap.scanning = false;
+        status_store.store(Arc::new(snap.clone()));
+    }
     snap
 }
 
@@ -569,19 +603,25 @@ pub fn spawn_pico_monitor(
             if let Some(mut disc) = parse_beacon_payload(&text, &src_ip) {
                 let cfg_snap = b_cfg.load();
                 disc.configured = cfg_snap.outputs.iter().any(|o| extract_ip(&o.addr) == disc.ip);
-                let mut cur = (**b_status.load()).clone();
-                cur.discovered.retain(|d| d.ip != disc.ip);
-                cur.discovered.push(disc);
-                cur.discovered.sort_by_key(|d| d.node_id);
+                let (cur_disc, cur_nodes) = {
+                    let _sg = status_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cur = (**b_status.load()).clone();
+                    cur.discovered.retain(|d| d.ip != disc.ip);
+                    cur.discovered.push(disc);
+                    cur.discovered.sort_by_key(|d| d.node_id);
+                    let out = (cur.discovered.clone(), cur.nodes.clone());
+                    b_status.store(Arc::new(cur));
+                    out
+                };
                 if cfg_snap.auto_discover {
                     let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
                     let mut updated = (**b_cfg.load()).clone();
-                    if reconcile_discovered_outputs(&mut updated, &cur.discovered, &cur.nodes) {
+                    if reconcile_discovered_outputs(&mut updated, &cur_disc, &cur_nodes) {
+                        updated.apply_auto_fps();
                         b_cfg.store(Arc::new(updated.clone()));
                         let _ = save_atomic(Path::new("data/cfg.json"), &updated);
                     }
                 }
-                b_status.store(Arc::new(cur));
             }
         }
     });
@@ -604,6 +644,7 @@ pub fn spawn_pico_monitor(
                             let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
                             let mut updated = (**config.load()).clone();
                             if reconcile_discovered_outputs(&mut updated, &snap.discovered, &snap.nodes) {
+                                updated.apply_auto_fps();
                                 config.store(Arc::new(updated.clone()));
                                 let _ = save_atomic(Path::new("data/cfg.json"), &updated);
                                 Some(updated)
@@ -615,7 +656,19 @@ pub fn spawn_pico_monitor(
                             snap = probe_outputs(&updated.outputs, &snap, auto_discover).await;
                         }
                     }
-                    status_store.store(Arc::new(snap));
+                    {
+                        let _sg = status_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let latest = status_store.load();
+                        for d in &latest.discovered {
+                            if d.source == "beacon" && !snap.discovered.iter().any(|x| x.ip == d.ip && x.source == "beacon") {
+                                snap.discovered.retain(|x| x.ip != d.ip);
+                                snap.discovered.push(d.clone());
+                            }
+                        }
+                        snap.discovered.sort_by_key(|d| d.node_id);
+                        snap.scanning = latest.scanning;
+                        status_store.store(Arc::new(snap));
+                    }
                 }
             }
             tick = tick.wrapping_add(1);
@@ -705,5 +758,15 @@ IP address       HW type     Flags       HW address            Mask     Device
         assert_eq!(cfg.outputs.len(), 3); // Pico-3 auto-added!
         assert_eq!(cfg.outputs[2].name, "Pico 3");
         assert_eq!(cfg.outputs[2].led_count, 1200); // 8 * 150!
+    }
+
+    #[test]
+    fn pico_node_name_matching_avoids_prefix_collisions() {
+        assert!(matches_pico_node_name("Pico 1", 1));
+        assert!(matches_pico_node_name("Pico-1", 1));
+        assert!(matches_pico_node_name("Pico 1 (Roof)", 1));
+        assert!(!matches_pico_node_name("Pico 10", 1));
+        assert!(!matches_pico_node_name("Pico-12", 1));
+        assert!(matches_pico_node_name("Pico 10", 10));
     }
 }
