@@ -129,6 +129,7 @@ pub struct RealtimeSnapshot {
     pub last_packet: Option<Instant>,
     pub timeout: Duration,
     pub active_protocol: Option<&'static str>,
+    pub tpm2_offset: usize,
 }
 
 impl RealtimeSnapshot {
@@ -138,6 +139,7 @@ impl RealtimeSnapshot {
             last_packet: None,
             timeout: Duration::from_secs(2),
             active_protocol: None,
+            tpm2_offset: 0,
         }
     }
 
@@ -152,7 +154,7 @@ impl RealtimeSnapshot {
 /// Lock-free reader / mutex-serialized writer for realtime UDP protocols.
 pub struct RealtimeChannel {
     pub latest: ArcSwap<RealtimeSnapshot>,
-    staging: Mutex<RealtimeSnapshot>,
+    staging: Mutex<(RealtimeSnapshot, Option<Instant>)>,
 }
 
 impl RealtimeChannel {
@@ -160,14 +162,30 @@ impl RealtimeChannel {
         let snap = RealtimeSnapshot::new(total_leds);
         Self {
             latest: ArcSwap::from_pointee(snap.clone()),
-            staging: Mutex::new(snap),
+            staging: Mutex::new((snap, None)),
         }
     }
 
     pub fn ingest(&self, pkt: &[u8], proto: &'static str) {
-        if let Ok(mut st) = self.staging.lock() {
-            if parse_realtime_packet(pkt, &mut st, proto) {
-                self.latest.store(Arc::new(st.clone()));
+        if let Ok(mut guard) = self.staging.lock() {
+            let (st, last_pub) = &mut *guard;
+            let was_active = st.is_active();
+            if parse_realtime_packet(pkt, st, proto) {
+                // Only clone & publish the 48 KB snapshot on PUSH/final chunks, initial takeover,
+                // or at most every 4 ms for chunked multi-universe protocols (Art-Net/E1.31).
+                let is_immediate = match proto {
+                    "DDP" => pkt.first().map(|&f| (f & DDP_FLAG_PUSH) != 0).unwrap_or(false),
+                    "TPM2.net" => pkt.len() > 6 && (pkt[5] <= 1 || pkt[4] >= pkt[5]),
+                    "UDP-RGB" => true,
+                    _ => false,
+                };
+                let elapsed_ok = last_pub
+                    .map(|t| t.elapsed() >= Duration::from_millis(4))
+                    .unwrap_or(true);
+                if is_immediate || !was_active || elapsed_ok {
+                    self.latest.store(Arc::new(st.clone()));
+                    *last_pub = Some(Instant::now());
+                }
             }
         }
     }
@@ -208,7 +226,11 @@ pub fn parse_realtime_packet(
             }
         }
         "E1.31" if pkt.len() > 126 && &pkt[4..16] == b"ASC-E1.17\0\0\0" => {
-            let universe = u16::from_be_bytes([pkt[113], pkt[114]]).saturating_sub(1) as usize;
+            let raw_u = u16::from_be_bytes([pkt[113], pkt[114]]);
+            if raw_u == 0 {
+                return false;
+            }
+            let universe = (raw_u - 1) as usize;
             let dmx_len =
                 (u16::from_be_bytes([pkt[123], pkt[124]]) & 0x0FFF).saturating_sub(1) as usize;
             let offset = universe * 510;
@@ -222,12 +244,26 @@ pub fn parse_realtime_packet(
         }
         "TPM2.net" if pkt.len() > 6 && pkt[0] == 0x9C && pkt[1] == 0xDA => {
             let len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            let pkt_num = pkt[4];
+            let pkt_total = pkt[5];
             if 6 + len <= pkt.len() {
-                let copy = len.min(rt.rgb.len());
-                rt.rgb[..copy].copy_from_slice(&pkt[6..6 + copy]);
-                rt.last_packet = Some(Instant::now());
-                rt.active_protocol = Some("TPM2.net");
-                return true;
+                let start = if pkt_total <= 1 || pkt_num <= 1 {
+                    0
+                } else {
+                    rt.tpm2_offset
+                };
+                if start < rt.rgb.len() {
+                    let copy = len.min(rt.rgb.len() - start);
+                    rt.rgb[start..start + copy].copy_from_slice(&pkt[6..6 + copy]);
+                    rt.tpm2_offset = if pkt_total <= 1 || pkt_num >= pkt_total {
+                        0
+                    } else {
+                        start + copy
+                    };
+                    rt.last_packet = Some(Instant::now());
+                    rt.active_protocol = Some("TPM2.net");
+                    return true;
+                }
             }
         }
         "UDP-RGB" if pkt.len() >= 2 => match pkt[0] {

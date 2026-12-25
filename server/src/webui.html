@@ -2616,7 +2616,7 @@ function renderLiveSegSelect() {
   const sel = document.getElementById('live-seg-sel');
   const segs = cfg.segments || [];
   if (activeSegIdx >= segs.length) activeSegIdx = 0;
-  sel.innerHTML = segs.map((s, i) => `<option value="${i}" ${i===activeSegIdx?'selected':''}>${s.name ? `#${i} ${s.name}` : `Segment #${i}`} · ${s.len} LEDs</option>`).join('');
+  sel.innerHTML = segs.map((s, i) => `<option value="${i}" ${i===activeSegIdx?'selected':''}>${escHtml(s.name ? `#${i} ${s.name}` : `Segment #${i}`)} · ${s.len} LEDs</option>`).join('');
 }
 
 /* ── EFFECTS & PALETTES ── */
@@ -2752,7 +2752,7 @@ function renderSegments() {
   mapEl.innerHTML = segs.map((s, i) => {
     const col = rgbToHex(s.col?.[0] || [255,107,26]);
     const flex = Math.max(1, s.len || 1);
-    return `<div class="addr-blk ${i===activeSegIdx?'sel':''} ${!s.on?'muted':''}" style="flex:${flex};background:linear-gradient(135deg, ${col}, rgba(10,12,18,0.65))" onclick="selectActiveSeg(${i})" title="Click to select #${i}">${s.name || '#'+i} (${s.len})</div>`;
+    return `<div class="addr-blk ${i===activeSegIdx?'sel':''} ${!s.on?'muted':''}" style="flex:${flex};background:linear-gradient(135deg, ${col}, rgba(10,12,18,0.65))" onclick="selectActiveSeg(${i})" title="Click to select #${i}">${escHtml(s.name || '#'+i)} (${s.len})</div>`;
   }).join('') || '<span class="muted mono" style="font-size:0.72rem;padding:0.2rem">No segments</span>';
 
   document.getElementById('seg-list').innerHTML = segs.map((s, idx) => {
@@ -2769,7 +2769,7 @@ function renderSegments() {
         const pe = ps + lpp - 1;
         items.push(`<option value="${ps}:${lpp}" ${(s.start===ps && s.len===lpp)?'selected':''}>P${bIdx+1} GP${gp} (${ps}–${pe})</option>`);
       }
-      return `<optgroup label="${o.name || ('Pico '+(bIdx+1))} Pins">${items.join('')}</optgroup>`;
+      return `<optgroup label="${escHtml(o.name || ('Pico '+(bIdx+1)))} Pins">${items.join('')}</optgroup>`;
     }).join('');
     const curVal = (s.start===0 && s.len===tot) ? 'all' : (cRanges.find(r => r.start===s.start && r.len===s.len) ? `${s.start}:${s.len}` : '');
     const opts = `<option value="" ${curVal===''?'selected':''}>Custom (${s.start}–${s.start+s.len-1})</option>`
@@ -2994,16 +2994,16 @@ async function loadPlaylists() {
   Object.keys(sp).forEach(k => {
     const s = (cfg.segments || [])[+k];
     const name = s && s.name ? `#${k} ${s.name}` : `Seg #${k}`;
-    pills.push(`<button class="chip ${pausedByGlobal?'':'on'}" onclick="activatePlaylist(null,${+k})">${name}: PL #${sp[k]}${pausedByGlobal?' (PAUSED)':''} ×</button>`);
+    pills.push(`<button class="chip ${pausedByGlobal?'':'on'}" onclick="activatePlaylist(null,${+k})">${escHtml(name)}: PL #${sp[k]}${pausedByGlobal?' (PAUSED)':''} ×</button>`);
   });
   document.getElementById('pl-active-pills').innerHTML = pills.join('') || '<span class="dim" style="font-size:0.72rem">No active playlists running</span>';
   document.getElementById('pl-list').innerHTML = list.map(pl => {
     const tSeg = (pl.target_seg !== null && pl.target_seg !== undefined) ? pl.target_seg : null;
     const tName = tSeg !== null ? (((cfg.segments||[])[tSeg]?.name) || `Seg #${tSeg}`) : 'Global';
     const gap = pl.gap_secs ? ` · gap ${pl.gap_secs}s` : '';
-    return `<div class="list-item" onclick="activatePlaylist(${pl.id},${tSeg===null?'null':tSeg})">
-      <span>${pl.name} (${pl.entries.length} steps${gap}) · <em style="color:var(--accent-2)">${tName}</em></span>
-      <span class="list-id">#${pl.id}</span>
+    return `<div class="list-item" onclick="activatePlaylist(${Number(pl.id)},${tSeg===null?'null':Number(tSeg)})">
+      <span>${escHtml(pl.name)} (${pl.entries.length} steps${gap}) · <em style="color:var(--accent-2)">${escHtml(tName)}</em></span>
+      <span class="list-id">#${Number(pl.id)}</span>
     </div>`;
   }).join('') || '<div class="list-item muted">No saved playlists</div>';
 }
@@ -3290,7 +3290,7 @@ function renderPicoOutputs() {
     return `
     <div class="seg-card ${cardCls}" style="margin:0">
       <div class="row" style="justify-content:space-between;margin-bottom:0.2rem">
-        <div class="row" style="gap:0.4rem"><strong class="mono">${(o.name||('Pico '+(i+1))).replace(/</g,'&lt;')}</strong>${badgeHtml}</div>
+        <div class="row" style="gap:0.4rem"><strong class="mono">${escHtml(o.name||('Pico '+(i+1)))}</strong>${badgeHtml}</div>
         <div class="row" style="gap:0.25rem">
           <button class="btn btn-sm ${testSolidActive && testSolidPicoIdx===i?'btn-bad':'btn-amber'}" onclick="toggleTestBlinkAll(${i})" title="Light only unused pins (without active effects) solid yellow on this Pico">${testSolidActive && testSolidPicoIdx===i?'Stop':'Solid'}</button>
           <button class="btn btn-sm ${picoBlinkIdx===i?'btn-bad':'btn-amber'}" onclick="togglePicoBlink(${i})" title="Blink ALL pins on this Pico (including assigned chains/effects) to identify the board">${picoBlinkIdx===i?'Stop':'Blink'}</button>
@@ -3300,8 +3300,8 @@ function renderPicoOutputs() {
       </div>
       ${metaLine}
       <div class="seg-grid" style="grid-template-columns:1fr;margin-top:0">
-        <label>Name<input class="inp" type="text" value="${(o.name||'').replace(/"/g,'&quot;')}" onchange="cfg.outputs[${i}].name=this.value;pushState()"></label>
-        <label>IP:Port<input class="inp mono" type="text" value="${o.addr}" onchange="cfg.outputs[${i}].addr=this.value;pushState()"></label>
+        <label>Name<input class="inp" type="text" value="${escHtml(o.name||'')}" onchange="cfg.outputs[${i}].name=this.value;pushState()"></label>
+        <label>IP:Port<input class="inp mono" type="text" value="${escHtml(o.addr)}" onchange="cfg.outputs[${i}].addr=this.value;pushState()"></label>
         <div class="seg-grid" style="grid-template-columns:1fr 1fr 1fr;margin-top:0;gap:0.4rem">
           <label>Pins<input class="inp mono" type="number" min="1" max="22" value="${o.pins||''}" placeholder="auto" onchange="const p=+this.value||0;cfg.outputs[${i}].pins=p;if(p>0&&cfg.outputs[${i}].leds_per_pin>0)cfg.outputs[${i}].led_count=p*cfg.outputs[${i}].leds_per_pin;pushState()"></label>
           <label>LEDs/Pin<input class="inp mono" type="number" min="1" max="400" value="${o.leds_per_pin||''}" placeholder="auto" onchange="const l=+this.value||0;cfg.outputs[${i}].leds_per_pin=l;if(l>0&&cfg.outputs[${i}].pins>0)cfg.outputs[${i}].led_count=cfg.outputs[${i}].pins*l;pushState()"></label>
@@ -4289,7 +4289,7 @@ function renderMergeList() {
   // Update group datalist & group filter bar
   const groupNames = [...new Set(chains.map(c => (c.group || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const dl = document.getElementById('chain-group-list');
-  if (dl) dl.innerHTML = groupNames.map(g => `<option value="${g.replace(/"/g,'&quot;')}">`).join('');
+  if (dl) dl.innerHTML = groupNames.map(g => `<option value="${escHtml(g)}">`).join('');
   const hasUngrouped = chains.some(c => !(c.group || '').trim());
   const gBar = document.getElementById('chain-group-bar');
   if (activeChainGroup !== '__all__' && activeChainGroup !== '__none__' && !groupNames.includes(activeChainGroup)) {
@@ -4309,7 +4309,8 @@ function renderMergeList() {
       for (const g of groupNames) {
         const cnt = chains.filter(c => (c.group || '').trim() === g).length;
         const lck = grpAllLocked(g);
-        chips.push(`<button class="chip ${activeChainGroup===g?'on':''}" onclick="selectChainGroup(${JSON.stringify(g).replace(/"/g,'&quot;')})">${lck?'🔒 ':''}▦ ${g} · ${cnt} (${grpTotal(g)})<span style="margin-left:0.35rem;opacity:0.75" title="Lock/unlock all chains in group" onclick="toggleGroupLock(${JSON.stringify(g).replace(/"/g,'&quot;')},event)">${lck?'🔓':'🔒'}</span></button>`);
+        const qg = escHtml(JSON.stringify(g));
+        chips.push(`<button class="chip ${activeChainGroup===g?'on':''}" onclick="selectChainGroup(${qg})">${lck?'🔒 ':''}▦ ${escHtml(g)} · ${cnt} (${grpTotal(g)})<span style="margin-left:0.35rem;opacity:0.75" title="Lock/unlock all chains in group" onclick="toggleGroupLock(${qg},event)">${lck?'🔓':'🔒'}</span></button>`);
       }
       if (hasUngrouped) {
         const cnt = chains.filter(c => !(c.group || '').trim()).length;
@@ -4338,10 +4339,10 @@ function renderMergeList() {
         : gd.mode === '2d'
           ? `${members.length} rows × ${maxLen} cols = ${members.length * maxLen} LEDs (2D${gd.serpentine?', serpentine':''})`
           : `${members.length} chain${members.length>1?'s':''} · ${sumLen} LEDs (series)`;
-      const qName = JSON.stringify(gName).replace(/"/g, '&quot;');
+      const qName = escHtml(JSON.stringify(gName));
       gCfgEl.classList.remove('hidden');
       gCfgEl.innerHTML = `
-        <strong style="font-size:0.78rem;color:#38bdf8">▦ Group: ${gName}</strong>
+        <strong style="font-size:0.78rem;color:#38bdf8">▦ Group: ${escHtml(gName)}</strong>
         <button class="btn btn-sm ${gd.mode==='series'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'series')">⇄ Series</button>
         <button class="btn btn-sm ${gd.mode==='parallel'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'parallel')">∥ Parallel</button>
         <button class="btn btn-sm ${gd.mode==='2d'?'btn-ok':''}" ${lckAll?'disabled':''} onclick="setGroupMode(${qName},'2d')">▦ 2D Matrix</button>
@@ -4367,10 +4368,10 @@ function renderMergeList() {
       const lockIcon = c.locked ? '🔒 ' : '';
       const modeIcon = isPar ? '∥ ' : '';
       const grpTag = (activeChainGroup === '__all__' && (c.group || '').trim())
-        ? `<span style="opacity:0.65;font-size:0.68em;margin-right:0.25rem">[${c.group.trim()}]</span>`
+        ? `<span style="opacity:0.65;font-size:0.68em;margin-right:0.25rem">[${escHtml(c.group.trim())}]</span>`
         : '';
       const delBtn = c.locked ? '' : `<span style="margin-left:0.35rem;color:var(--bad)" onclick="deleteChain(${i},event)">×</span>`;
-      return `<button class="chip ${i===activeChainIdx?'on':''}" onclick="selectChain(${i})">${lockIcon}${modeIcon}${grpTag}${c.name} (${total}) ${delBtn}</button>`;
+      return `<button class="chip ${i===activeChainIdx?'on':''}" onclick="selectChain(${i})">${lockIcon}${modeIcon}${grpTag}${escHtml(c.name)} (${total}) ${delBtn}</button>`;
     }).join('');
 
   let cursor = 0;
@@ -4389,7 +4390,7 @@ function renderMergeList() {
       const gridBtn = c.pins.length >= 2
         ? `<button class="btn btn-sm" ${c.locked?'disabled':''} style="padding:0.15rem 0.45rem;font-size:0.68rem" onclick="enableChain2DGrid(${ci},event)" title="Configure as a real 2D grid (width × strips) for 2D Rain, Fire, Plasma, Waves">▦ 2D Grid</button>`
         : '';
-      if (!c.pins.length) return `<div class="row" style="gap:0.4rem"><strong class="dim">${c.name}:</strong> (empty) ${modeBtn} ${lockBtn}</div>`;
+      if (!c.pins.length) return `<div class="row" style="gap:0.4rem"><strong class="dim">${escHtml(c.name)}:</strong> (empty) ${modeBtn} ${lockBtn}</div>`;
       const cStart = cursor;
       let chips;
       if (isPar) {
@@ -4397,16 +4398,16 @@ function renderMergeList() {
         const sh = +c.shift || 0;
         chips = c.pins.map((p, i) => {
           const shTag = (sh > 0 && i > 0) ? ` +${(i * sh) % Math.max(1, cLen)}` : '';
-          return `<span class="bus-node">#${i+1} ${p.label} · ${p.cnt} [${cStart}–${cStart + p.cnt - 1}${shTag}] ${p.rev?'←':'→'}</span>`;
+          return `<span class="bus-node">#${i+1} ${escHtml(p.label)} · ${p.cnt} [${cStart}–${cStart + p.cnt - 1}${shTag}] ${p.rev?'←':'→'}</span>`;
         });
         cursor += cLen;
-        return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem">${lockBtn}${modeBtn}${shiftCtrl}${gridBtn}<strong style="min-width:96px;color:${ci===activeChainIdx?'var(--accent-2)':'var(--ink)'}">${c.name} [${cStart}–${cursor-1}]</strong>${chips.join('<span class="bus-arrow">∥</span>')}</div>`;
+        return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem">${lockBtn}${modeBtn}${shiftCtrl}${gridBtn}<strong style="min-width:96px;color:${ci===activeChainIdx?'var(--accent-2)':'var(--ink)'}">${escHtml(c.name)} [${cStart}–${cursor-1}]</strong>${chips.join('<span class="bus-arrow">∥</span>')}</div>`;
       } else {
         chips = c.pins.map((p, i) => {
           const start = cursor, end = cursor + p.cnt - 1; cursor += p.cnt;
-          return `<span class="bus-node">#${i+1} ${p.label} · ${p.cnt} [${start}–${end}] ${p.rev?'←':'→'}</span>`;
+          return `<span class="bus-node">#${i+1} ${escHtml(p.label)} · ${p.cnt} [${start}–${end}] ${p.rev?'←':'→'}</span>`;
         });
-        return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem">${lockBtn}${modeBtn}${gridBtn}<strong style="min-width:96px;color:${ci===activeChainIdx?'var(--accent-2)':'var(--ink)'}">${c.name} [${cStart}–${cursor-1}]</strong>${chips.join('<span class="bus-arrow">──►</span>')}</div>`;
+        return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem">${lockBtn}${modeBtn}${gridBtn}<strong style="min-width:96px;color:${ci===activeChainIdx?'var(--accent-2)':'var(--ink)'}">${escHtml(c.name)} [${cStart}–${cursor-1}]</strong>${chips.join('<span class="bus-arrow">──►</span>')}</div>`;
       }
     });
     const auto = calcAutoMaxFps();
@@ -4418,7 +4419,7 @@ function renderMergeList() {
   const activePins = chains[activeChainIdx].pins;
   document.getElementById('merge-list').innerHTML = activePins.map((p, i) =>
     `<div class="list-item" style="flex-wrap:wrap;gap:0.4rem;${isLocked?'opacity:0.78':''}">
-      <span style="min-width:110px"><strong>#${i+1}</strong> ${isLocked?'🔒 ':''}${p.label}</span>
+      <span style="min-width:110px"><strong>#${i+1}</strong> ${isLocked?'🔒 ':''}${escHtml(p.label)}</span>
       <span class="row" style="gap:0.3rem;margin-left:auto">
         <label class="fld-label" style="font-size:0.68rem">LEDs <input class="inp mono" type="number" min="1" max="400" value="${p.cnt}" ${dis} style="width:58px;padding:0.2rem 0.35rem;font-size:0.74rem;text-align:right" onchange="updateMergePin(${i},'cnt',this.value)"></label>
         <label class="fld-label" style="font-size:0.68rem">Skip <input class="inp mono" type="number" min="0" max="50" value="${p.skip||0}" ${dis} style="width:46px;padding:0.2rem 0.3rem;font-size:0.74rem;text-align:right" onchange="updateMergePin(${i},'skip',this.value)"></label>
@@ -4559,7 +4560,7 @@ function renderFinderExceptions() {
   document.getElementById('find-exc-list').innerHTML = finderExceptions.length
     ? finderExceptions.map((ch, i) => `
       <div class="list-item">
-        <span><strong style="color:var(--ok)">✓</strong> ${finderPinLabels[ch] || ('ch '+ch)}</span>
+        <span><strong style="color:var(--ok)">✓</strong> ${escHtml(finderPinLabels[ch] || ('ch '+ch))}</span>
         <span class="row" style="gap:0.3rem">
           <button class="btn btn-sm btn-ok" onclick="addFoundToChain(${ch})" title="Append to currently selected chain">+ Add to Strip</button>
           <button class="btn btn-sm btn-accent" onclick="addFoundToNewChain(${ch})" title="Create a new chain with this pin">+ New Chain</button>
@@ -4710,7 +4711,7 @@ async function lightFinderCh(ch) {
   picoBlinkIdx = null;
   syncTestButtons();
   b.classList.add('lit');
-  b.innerHTML = `<strong style="color:var(--ok)">● LIT:</strong> ${finderPinLabels[ch] || ('ch '+ch)} &nbsp;·&nbsp; ${userLen} LEDs (live probe, segments untouched)`;
+  b.innerHTML = `<strong style="color:var(--ok)">● LIT:</strong> ${escHtml(finderPinLabels[ch] || ('ch '+ch))} &nbsp;·&nbsp; ${userLen} LEDs (live probe, segments untouched)`;
 }
 async function startPinFinder() {
   if (testSolidActive || picoBlinkIdx !== null) {
@@ -4975,7 +4976,7 @@ function renderPowerControls() {
     const chMa = o.ma_per_channel || 20;
     const grp = o.psu_group ?? 0;
     return `<div class="pwr-row">
-      <div style="min-width:0"><strong style="font-size:0.8rem">${o.name || 'Pico '+(i+1)}</strong><div class="dim mono" style="font-size:0.66rem">${(o.led_count||0).toLocaleString()} LEDs</div></div>
+      <div style="min-width:0"><strong style="font-size:0.8rem">${escHtml(o.name || 'Pico '+(i+1))}</strong><div class="dim mono" style="font-size:0.66rem">${(o.led_count||0).toLocaleString()} LEDs</div></div>
       <div class="mono" style="font-size:0.74rem;color:#38bdf8" id="pwr-out-live-${i}">${(live/1000).toFixed(2)} A${o.abl_max_ma>0?` / ${limA} A`:''}</div>
       <label class="fld-label" style="font-size:0.66rem;flex-direction:column;align-items:flex-start;gap:0.15rem">Max A (0=off)<input id="pwr-lim-${i}" class="inp" type="number" min="0" step="0.5" value="${limA}" style="width:78px;padding:0.25rem 0.4rem;font-family:var(--font-mono);font-size:0.74rem"></label>
       <label class="fld-label" style="font-size:0.66rem;flex-direction:column;align-items:flex-start;gap:0.15rem">mA / ch<input id="pwr-chma-${i}" class="inp" type="number" min="1" max="100" step="1" value="${chMa}" style="width:68px;padding:0.25rem 0.4rem;font-family:var(--font-mono);font-size:0.74rem"></label>

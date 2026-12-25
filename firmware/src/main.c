@@ -70,7 +70,8 @@ static inline void frame_mailbox_publish(uint8_t idx) {
 }
 
 static int format_beacon(char *buf, size_t cap, const w5500_net_config_t *net_cfg) {
-    return snprintf(
+    if (!buf || cap == 0) return 0;
+    int n = snprintf(
         buf, cap,
         "HFRL400:%u:%u.%u.%u.%u:%02x:%02x:%02x:%02x:%02x:%02x:%u:%u rx=%lu ok=%lu c1=%lu len=%u fl=%02x off=%u dl=%u rgb=%u,%u,%u",
         (unsigned)PICO_NODE_ID,
@@ -82,6 +83,9 @@ static int format_beacon(char *buf, size_t cap, const w5500_net_config_t *net_cf
         (unsigned)dbg_len, (unsigned)dbg_fl, (unsigned)dbg_off, (unsigned)dbg_dlen,
         (unsigned)dbg_r0, (unsigned)dbg_g0, (unsigned)dbg_b0
     );
+    if (n < 0) { buf[0] = '\0'; return 0; }
+    if ((size_t)n >= cap) return (int)(cap - 1u);
+    return n;
 }
 
 static void ws2811_pio_init(void) {
@@ -138,11 +142,27 @@ static void core1_render_entry(void) {
             uint8_t read_idx = frame_pub_idx & 1u;
             uint8_t num_ch = g_num_channels;
             uint16_t leds_per_ch = g_leds_per_ch;
-            size_t bp_count = active_bitplanes();
+            uint8_t use_pl = g_use_pin_lengths;
+            uint16_t pin_snap[MAX_LED_CHANNELS];
+            uint16_t max_l = leds_per_ch;
+            if (use_pl) {
+                max_l = 0;
+                for (int i = 0; i < MAX_LED_CHANNELS; i++) {
+                    uint16_t l = g_pin_lengths[i];
+                    if (l > MAX_LEDS_PER_CH) l = MAX_LEDS_PER_CH;
+                    pin_snap[i] = l;
+                    if (l > max_l) max_l = l;
+                }
+            } else {
+                memset(pin_snap, 0, sizeof(pin_snap));
+                if (max_l > MAX_LEDS_PER_CH) max_l = MAX_LEDS_PER_CH;
+            }
+            size_t bp_count = (size_t)max_l * 24u;
             if (bp_count > MAX_BITPLANES) bp_count = MAX_BITPLANES;
 
             if (bp_count > 0) {
-                transpose_bitplanes_rgb(staging_rgb[read_idx], pio_bitplanes[back_buf], num_ch, leds_per_ch);
+                transpose_bitplanes_rgb_snap(staging_rgb[read_idx], pio_bitplanes[back_buf],
+                                             num_ch, leds_per_ch, use_pl, pin_snap, max_l);
             }
             __dmb();
             seen_seq = pub;
