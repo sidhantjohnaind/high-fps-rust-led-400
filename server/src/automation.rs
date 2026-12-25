@@ -427,8 +427,8 @@ pub struct AutomationRuntime {
     pub playlist_last_id: Option<u8>,
     pub playlist_elapsed_ms: u64,
     pub global_in_gap: bool,
-    /// Per-segment playlist state: `seg_idx -> (entry_idx, elapsed_ms, active_playlist_id)`.
-    pub seg_playlist_state: BTreeMap<usize, (usize, u64, u8)>,
+    /// Per-segment playlist state: `seg_idx -> (entry_idx, elapsed_ms, active_playlist_id, repeat_count, in_gap)`.
+    pub seg_playlist_state: BTreeMap<usize, (usize, u64, u8, u16, bool)>,
     pub random_elapsed_ms: u64,
     pub random_rng: u32,
     pub last_random_id: Option<u8>,
@@ -451,8 +451,15 @@ pub fn current_day_of_year(tz_offset_mins: i16) -> u16 {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    (doy + 1).clamp(1, 366) as u16
+    let y = yoe as i64 + era * 400;
+    let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy_mar + 2) / 153;
+    let d = doy_mar - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const CUM: [u16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    (CUM[(m - 1) as usize] + d as u16 + if is_leap && m > 2 { 1 } else { 0 }).clamp(1, 366)
 }
 
 /// Returns local day-of-week bitmask (`Mon = 1<<0 .. Sun = 1<<6`).
@@ -545,6 +552,7 @@ impl AutomationRuntime {
         let hour = (local_mins / 60) as u8;
         let minute = (local_mins % 60) as u8;
         let mut changed = false;
+        let mut playlist_switched = false;
 
         // 1. Nightlight dimming curve (resets cleanly on re-trigger and resumes across restarts)
         if cfg.nightlight.on {
@@ -629,6 +637,7 @@ impl AutomationRuntime {
                             if let Some(preset) = store.presets.get(&next_entry.preset_id) {
                                 apply_global_preset(cfg, store, preset);
                                 cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
+                                playlist_switched = true;
                                 changed = true;
                             }
                         }
@@ -649,6 +658,7 @@ impl AutomationRuntime {
                                     if let Some(preset) = store.presets.get(&next_entry.preset_id) {
                                         apply_global_preset(cfg, store, preset);
                                         cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
+                                        playlist_switched = true;
                                         changed = true;
                                     }
                                 }
@@ -682,22 +692,62 @@ impl AutomationRuntime {
             let state = self
                 .seg_playlist_state
                 .entry(seg_idx)
-                .or_insert((0, 0, pl_id));
+                .or_insert((0, 0, pl_id, 0, false));
             if state.2 != pl_id {
-                *state = (0, 0, pl_id); // Latest-start-wins: reset timer on playlist swap
+                *state = (0, 0, pl_id, 0, false); // Latest-start-wins: reset timer on playlist swap
+            }
+            if pl.repeat > 0 && state.3 >= pl.repeat {
+                continue;
             }
             let entry = &pl.entries[state.0 % pl.entries.len()];
             state.1 += dt_ms;
-            let dur_ms = (entry.dur_ds.max(1) as u64) * 100;
-            if state.1 >= dur_ms {
-                state.1 = 0;
-                state.0 = (state.0 + 1) % pl.entries.len();
-                let next_entry = &pl.entries[state.0];
-                if let Some(preset) = store.presets.get(&next_entry.preset_id) {
-                    if let Some(src) = preset.segments.get(seg_idx).or_else(|| preset.segments.first()) {
-                        apply_preset_look_to_seg(&mut cfg.segments[seg_idx], src);
-                        cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
-                        changed = true;
+            if state.4 {
+                let gap_ms = (pl.gap_secs as u64) * 1000;
+                if gap_ms == 0 || state.1 >= gap_ms {
+                    state.1 = 0;
+                    state.4 = false;
+                    let next_idx = state.0 + 1;
+                    if next_idx >= pl.entries.len() {
+                        state.3 = state.3.saturating_add(1);
+                        if pl.repeat > 0 && state.3 >= pl.repeat {
+                            state.0 = 0;
+                            continue;
+                        }
+                    }
+                    state.0 = next_idx % pl.entries.len();
+                    let next_entry = &pl.entries[state.0];
+                    if let Some(preset) = store.presets.get(&next_entry.preset_id) {
+                        if let Some(src) = preset.segments.get(seg_idx).or_else(|| preset.segments.first()) {
+                            apply_preset_look_to_seg(&mut cfg.segments[seg_idx], src);
+                            cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
+                            playlist_switched = true;
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                let dur_ms = (entry.dur_ds.max(1) as u64) * 100;
+                if state.1 >= dur_ms {
+                    state.1 = 0;
+                    if pl.gap_secs > 0 {
+                        state.4 = true;
+                    } else {
+                        let next_idx = state.0 + 1;
+                        if next_idx >= pl.entries.len() {
+                            state.3 = state.3.saturating_add(1);
+                        }
+                        if pl.repeat == 0 || state.3 < pl.repeat {
+                            state.0 = next_idx % pl.entries.len();
+                            let next_entry = &pl.entries[state.0];
+                            if let Some(preset) = store.presets.get(&next_entry.preset_id) {
+                                if let Some(src) = preset.segments.get(seg_idx).or_else(|| preset.segments.first()) {
+                                    apply_preset_look_to_seg(&mut cfg.segments[seg_idx], src);
+                                    cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
+                                    playlist_switched = true;
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -770,6 +820,9 @@ impl AutomationRuntime {
             }
         }
 
+        if changed && !playlist_switched {
+            cfg.transition_override_ms = None;
+        }
         changed
     }
 }

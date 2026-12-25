@@ -66,12 +66,32 @@ impl AudioChannel {
         }
     }
 
-    /// Parses AudioSync v1/v2 UDP packets (header `00001` / `00002` + volume + 16 FFT bins).
+    /// Parses AudioSync v1/v2 UDP packets (real 44-byte v2 struct + compact 26-byte v1/legacy format).
     pub fn ingest_udp(&self, pkt: &[u8]) {
+        if pkt.len() >= 34 && &pkt[0..6] == b"00002\0" {
+            // Standard 44-byte AudioSync v2: [6..8] pressure, [8..12] f32 sampleRaw,
+            // [12..16] f32 sampleSmth, [16] peak, [17] frameCounter, [18..34] fftResult[16]
+            let raw = f32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            let smth = f32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+            let vol = if raw.is_finite() { raw.clamp(0.0, 255.0) as u8 } else { 0 };
+            let vol_smth = if smth.is_finite() { smth.clamp(0.0, 255.0) as u8 } else { vol };
+            let peak = pkt[16] > 0;
+            let mut bins = [0u8; 16];
+            bins.copy_from_slice(&pkt[18..34]);
+            self.update(AudioFrame {
+                volume: vol,
+                volume_smth: vol_smth,
+                peak,
+                fft_bins: bins,
+                major_freq_hz: 0.0,
+                last_update: Some(Instant::now()),
+            });
+            return;
+        }
         if pkt.len() < 26 {
             return;
         }
-        // AudioSync v2 starts with "00002\0" (6 bytes)
+        // Compact/legacy v1 packet layout
         if &pkt[0..5] == b"00002" || &pkt[0..5] == b"00001" {
             let vol = pkt[8];
             let peak = pkt[9] > 0;
@@ -96,6 +116,10 @@ pub fn spawn_audio_listener(audio_chan: Arc<AudioChannel>) {
             let Ok(sock) = UdpSocket::bind(("0.0.0.0", AUDIO_SYNC_PORT)) else {
                 return;
             };
+            let _ = sock.join_multicast_v4(
+                &std::net::Ipv4Addr::new(239, 0, 0, 1),
+                &std::net::Ipv4Addr::UNSPECIFIED,
+            );
             let mut buf = [0u8; 512];
             while let Ok((len, _)) = sock.recv_from(&mut buf) {
                 audio_chan.ingest_udp(&buf[..len]);

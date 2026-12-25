@@ -213,9 +213,9 @@ pub fn parse_realtime_packet(
                 return true;
             }
         }
-        "Art-Net" if pkt.len() > 18 && &pkt[0..8] == b"Art-Net\0" => {
+        "Art-Net" if pkt.len() > 18 && &pkt[0..8] == b"Art-Net\0" && pkt[8] == 0x00 && pkt[9] == 0x50 => {
             let universe = u16::from_le_bytes([pkt[14], pkt[15]]) as usize;
-            let len = u16::from_be_bytes([pkt[16], pkt[17]]) as usize;
+            let len = (u16::from_be_bytes([pkt[16], pkt[17]]) as usize).min(510);
             let offset = universe * 510;
             if offset < rt.rgb.len() && 18 + len <= pkt.len() {
                 let copy = len.min(rt.rgb.len() - offset);
@@ -225,14 +225,15 @@ pub fn parse_realtime_packet(
                 return true;
             }
         }
-        "E1.31" if pkt.len() > 126 && &pkt[4..16] == b"ASC-E1.17\0\0\0" => {
+        "E1.31" if pkt.len() > 126 && &pkt[4..16] == b"ASC-E1.17\0\0\0" && pkt[125] == 0x00 => {
             let raw_u = u16::from_be_bytes([pkt[113], pkt[114]]);
             if raw_u == 0 {
                 return false;
             }
             let universe = (raw_u - 1) as usize;
-            let dmx_len =
-                (u16::from_be_bytes([pkt[123], pkt[124]]) & 0x0FFF).saturating_sub(1) as usize;
+            let dmx_len = ((u16::from_be_bytes([pkt[123], pkt[124]]) & 0x0FFF)
+                .saturating_sub(1) as usize)
+                .min(510);
             let offset = universe * 510;
             if offset < rt.rgb.len() && 126 + dmx_len <= pkt.len() {
                 let copy = dmx_len.min(rt.rgb.len() - offset);

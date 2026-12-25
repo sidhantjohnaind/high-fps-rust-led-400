@@ -359,7 +359,7 @@ int main(void) {
 
         // Only retry DHCP when idle (no active DDP stream) so dhcp_acquire's temporary
         // 0.0.0.0 reset never blacks out live rendering or OTA reachability.
-        if (net_ok && link_ok && !dhcp_ok && dbg_ok == 0 && now >= next_dhcp_retry_us) {
+        if (net_ok && link_ok && !dhcp_ok && dbg_ok == 0 && !ota_is_active() && now >= next_dhcp_retry_us) {
             next_dhcp_retry_us = now + 30000000u;
             if (dhcp_acquire(&net_cfg, (uint8_t)PICO_NODE_ID, 2500u)) {
                 dhcp_ok = true;

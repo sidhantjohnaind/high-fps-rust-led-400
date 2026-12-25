@@ -161,17 +161,21 @@ pub fn parse_beacon_payload(payload: &str, src_ip: &str) -> Option<DiscoveredPic
         return None;
     }
     let node_id = parts[0].parse::<u8>().ok()?;
-    let ip = parts
-        .get(1)
-        .copied()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(src_ip)
-        .to_string();
+    let ip = src_ip
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|a| a.to_string())
+        .or_else(|| {
+            parts
+                .get(1)
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                .map(|a| a.to_string())
+        })?;
     let (mac, pins, leds_per_pin) = if parts.len() >= 10 {
         // node_id(0), ip(1), mac(2..8), pins(8), leds_per_pin(9)
         let m = parts[2..8].join(":").to_ascii_lowercase();
-        let p = parts[8].split_whitespace().next().unwrap_or("").parse::<usize>().unwrap_or(0);
-        let l = parts[9].split_whitespace().next().unwrap_or("").parse::<usize>().unwrap_or(0);
+        let p = parts[8].split_whitespace().next().unwrap_or("").parse::<usize>().unwrap_or(0).min(22);
+        let l = parts[9].split_whitespace().next().unwrap_or("").parse::<usize>().unwrap_or(0).min(400);
         (m, p, l)
     } else if parts.len() >= 8 {
         let m = parts[2..8].join(":").to_ascii_lowercase();
@@ -179,6 +183,9 @@ pub fn parse_beacon_payload(payload: &str, src_ip: &str) -> Option<DiscoveredPic
     } else {
         (format!("{}{:02x}", PICO_MAC_PREFIX, node_id), 0, 0)
     };
+    if !mac.starts_with(PICO_MAC_PREFIX) {
+        return None;
+    }
     let core1_frames = trimmed
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("c1="))
@@ -260,7 +267,7 @@ pub fn reconcile_discovered_outputs(cfg: &mut EngineConfig, discovered: &[Discov
     for d in discovered.iter().filter(|d| d.online) {
         let new_addr = format!("{}:4048", d.ip);
         let reported_total = if d.pins > 0 && d.leds_per_pin > 0 {
-            d.pins * d.leds_per_pin
+            d.pins.min(22).saturating_mul(d.leds_per_pin.min(400)).min(8800)
         } else {
             0
         };
@@ -276,11 +283,11 @@ pub fn reconcile_discovered_outputs(cfg: &mut EngineConfig, discovered: &[Discov
             }
             continue;
         }
-        // Check if a matching offline/conflict Pico-<node_id> output moved to this IP
+        // Check if a matching offline/conflict/unprobed Pico-<node_id> output moved to this IP
         let moved_idx = cfg.outputs.iter().enumerate().find_map(|(idx, o)| {
             let matches_name = matches_pico_node_name(&o.name, d.node_id);
-            let is_down = nodes.iter().find(|n| n.idx == idx).map(|n| !n.online).unwrap_or(false);
-            if matches_name && is_down { Some(idx) } else { None }
+            let is_down_or_unprobed = nodes.iter().find(|n| n.idx == idx).map(|n| !n.online).unwrap_or(true);
+            if matches_name && is_down_or_unprobed { Some(idx) } else { None }
         });
 
         // Check if this node_id is already online at another IP (never create duplicate Pico <id> entries)
@@ -616,7 +623,9 @@ pub fn spawn_pico_monitor(
                 if cfg_snap.auto_discover {
                     let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
                     let mut updated = (**b_cfg.load()).clone();
-                    if reconcile_discovered_outputs(&mut updated, &cur_disc, &cur_nodes) {
+                    if updated.auto_discover
+                        && reconcile_discovered_outputs(&mut updated, &cur_disc, &cur_nodes)
+                    {
                         updated.apply_auto_fps();
                         b_cfg.store(Arc::new(updated.clone()));
                         let _ = save_atomic(Path::new("data/cfg.json"), &updated);

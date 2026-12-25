@@ -850,11 +850,14 @@ pub fn render_frame_with_fx(
             let seg_end = seg.start.saturating_add(seg.len).min(TOTAL_LEDS);
             let actual_len = seg_end.saturating_sub(seg.start);
 
-            let group = seg.grouping.max(1);
-            let stride = group + seg.spacing;
-            let eff_len = (((actual_len + stride - 1) / stride) * group).max(1);
+            let group = seg.grouping.clamp(1, TOTAL_LEDS);
+            let spacing = seg.spacing.min(TOTAL_LEDS);
+            let stride = group.saturating_add(spacing).max(1);
+            let eff_len = (actual_len.saturating_add(stride - 1) / stride)
+                .saturating_mul(group)
+                .max(1);
             // Number of logical effect steps (1 per group)
-            let virt_len = ((actual_len + stride - 1) / stride).max(1);
+            let virt_len = (actual_len.saturating_add(stride - 1) / stride).max(1);
             let _ = eff_len;
 
             if seg.fx >= 255 {
@@ -864,12 +867,13 @@ pub fn render_frame_with_fx(
                         .unwrap_or_default();
                     let is_2d_mode = fx_non_ps_is_2d(seg.fx) || fx_ps_is_2d(seg.fx);
                     let (seg_is_2d, seg_w, seg_h, pix_len) = if is_2d_mode && ledmap.matrix_2d.enabled {
-                        let w = ledmap.matrix_2d.width.max(1);
-                        let h = ledmap.matrix_2d.height.max(1);
-                        (true, w, h, w * h)
+                        let w = ledmap.matrix_2d.width.clamp(1, TOTAL_LEDS);
+                        let h = ledmap.matrix_2d.height.clamp(1, TOTAL_LEDS);
+                        let pl = w.saturating_mul(h).min(TOTAL_LEDS).max(1);
+                        (true, w, h, pl)
                     } else if is_2d_mode {
                         let (w, h) = auto_2d_dims(virt_len);
-                        (true, w, h, w * h)
+                        (true, w, h, w.saturating_mul(h).min(TOTAL_LEDS).max(1))
                     } else {
                         (false, virt_len, 1, virt_len)
                     };
@@ -926,7 +930,7 @@ pub fn render_frame_with_fx(
                         if stride > 1 && (i % stride) >= group {
                             continue;
                         }
-                        let mut eff_idx = ((i / stride) + seg.offset) % virt_len;
+                        let mut eff_idx = ((i / stride).saturating_add(seg.offset)) % virt_len;
                         if seg.reverse {
                             eff_idx = virt_len - 1 - eff_idx;
                         }
@@ -935,8 +939,9 @@ pub fn render_frame_with_fx(
                         }
                         let pidx = if use_mat_map {
                             let (mx, my) = ledmap.matrix_2d.index_to_xy(eff_idx);
-                            if mx < seg_w && my < seg_h {
-                                my * seg_w + mx
+                            let idx_2d = my.saturating_mul(seg_w).saturating_add(mx);
+                            if mx < seg_w && my < seg_h && idx_2d < state.pixels.len() {
+                                idx_2d
                             } else {
                                 continue;
                             }
@@ -971,7 +976,7 @@ pub fn render_frame_with_fx(
                     if stride > 1 && (i % stride) >= group {
                         continue;
                     }
-                    let mut eff_idx = ((i / stride) + seg.offset) % virt_len;
+                    let mut eff_idx = ((i / stride).saturating_add(seg.offset)) % virt_len;
                     if seg.reverse {
                         eff_idx = virt_len - 1 - eff_idx;
                     }
@@ -991,7 +996,7 @@ pub fn render_frame_with_fx(
                 if stride > 1 && (i % stride) >= group {
                     continue;
                 }
-                let mut eff_idx = ((i / stride) + seg.offset) % virt_len;
+                let mut eff_idx = ((i / stride).saturating_add(seg.offset)) % virt_len;
                 if seg.reverse {
                     eff_idx = virt_len - 1 - eff_idx;
                 }
@@ -1188,12 +1193,18 @@ pub fn run_render_loop(
     let mut physical_buf: Box<[u8; TOTAL_LEDS * 3]> =
         vec![0u8; TOTAL_LEDS * 3].into_boxed_slice().try_into().unwrap();
     let mut prev_active_len: usize = 0;
+    let mut prev_eff_bri: u8 = {
+        let c = config_store.load();
+        if c.on { c.bri } else { 0 }
+    };
+    let mut last_eff_bri: u8 = prev_eff_bri;
     let mut particles = ParticlePool::default();
     let mut fx_pool = SegFxPool::default();
     let mut copy_snapshot: Box<[[u8; 3]; TOTAL_LEDS]> =
         vec![[0u8; 3]; TOTAL_LEDS].into_boxed_slice().try_into().unwrap();
     let mut locked_mask: Vec<bool> = Vec::new();
     let mut saved_locked: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut saved_logical: Vec<(usize, [u8; 3])> = Vec::new();
 
     let loop_start = Instant::now();
     let mut frame_idx: u64 = 0;
@@ -1252,6 +1263,7 @@ pub fn run_render_loop(
                         .unwrap_or(0),
                 );
             *prev_logical_buf = *logical_buf;
+            prev_eff_bri = last_eff_bri;
             trans_frame = 0;
             let t_ms = cfg.transition_override_ms.unwrap_or(cfg.transition_ms) as u64;
             trans_total_frames = ((t_ms * fps) / 1000).max(1);
@@ -1273,6 +1285,7 @@ pub fn run_render_loop(
                         .iter()
                         .any(|s| s.locked || (protect_active && s.on && s.len > 0));
                 saved_locked.clear();
+                saved_logical.clear();
                 if has_protected {
                     let anim_frame =
                         (loop_start.elapsed().as_micros() * TARGET_FPS as u128 / 1_000_000) as u64;
@@ -1306,6 +1319,16 @@ pub fn run_render_loop(
                             ));
                         }
                     }
+                    for seg in &cfg.segments {
+                        if !(seg.locked || (protect_active && seg.on && seg.len > 0)) {
+                            continue;
+                        }
+                        let s = seg.start.min(TOTAL_LEDS);
+                        let e = seg.start.saturating_add(seg.len).min(TOTAL_LEDS);
+                        for k in s..e {
+                            saved_logical.push((k, logical_buf[k]));
+                        }
+                    }
                 }
                 apply_test_override(
                     &cfg,
@@ -1320,6 +1343,9 @@ pub fn run_render_loop(
                         physical_buf[b] = rgb[0];
                         physical_buf[b + 1] = rgb[1];
                         physical_buf[b + 2] = rgb[2];
+                    }
+                    for &(k, rgb) in &saved_logical {
+                        logical_buf[k] = rgb;
                     }
                 }
                 (true, Some("TEST"), false, true)
@@ -1348,6 +1374,7 @@ pub fn run_render_loop(
                 );
 
                 let in_trans = trans_frame < trans_total_frames;
+                let curr_eff_bri = if cfg.on { cfg.bri } else { 0 };
                 if in_trans {
                     let active_len = cfg
                         .segments
@@ -1365,14 +1392,21 @@ pub fn run_render_loop(
                         prog,
                         cfg.transition_style,
                     );
-                    // Re-flush blended logical_buf -> physical_buf so Picos actually see the transition!
-                    let bright_scale = if cfg.on { (cfg.bri as u32 * 4095) / 255 } else { 0 };
+                    // Re-flush full un-swizzled RGB buffer so non-active realtime pixels are never double-swizzled
+                    let eff_bri = ((prev_eff_bri as u32 * (256 - prog as u32))
+                        + (curr_eff_bri as u32 * prog as u32))
+                        >> 8;
+                    let bright_scale = (eff_bri * 4095) / 255;
                     let dither = if target_fps >= 200 {
                         DITHER_BAYER16[(anim_frame & 0x0F) as usize]
                     } else {
                         8
                     };
-                    for logical_idx in 0..active_len {
+                    let flush_len = if rta { TOTAL_LEDS } else { active_len };
+                    if !rta {
+                        physical_buf.fill(0);
+                    }
+                    for logical_idx in 0..flush_len {
                         let Some(phys_idx) = ledmap.resolve(logical_idx, TOTAL_LEDS) else {
                             continue;
                         };
@@ -1397,7 +1431,10 @@ pub fn run_render_loop(
                         }
                     }
                     flush_physical_post_process(&cfg, &mut physical_buf);
+                    last_eff_bri = eff_bri as u8;
                     trans_frame += 1;
+                } else {
+                    last_eff_bri = curr_eff_bri;
                 }
                 (rta, rtp, in_trans, false)
             };
