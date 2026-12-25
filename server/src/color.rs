@@ -158,7 +158,7 @@ impl Palette {
         for win in self.stops.windows(2) {
             let (p0, c0) = win[0];
             let (p1, c1) = win[1];
-            if pos >= p0 && pos <= p1 {
+            if p1 >= p0 && pos >= p0 && pos <= p1 {
                 let span = (p1 - p0).max(1) as u16;
                 let t = (pos - p0) as u16;
                 return [

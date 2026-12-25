@@ -110,21 +110,30 @@ async fn send_and_wait_ack(
         sock.send_to(pkt, target)
             .await
             .map_err(|e| format!("UDP send failed: {}", e))?;
-        let wait = tokio::time::timeout(Duration::from_millis(timeout_ms), sock.recv_from(&mut rx)).await;
-        if let Ok(Ok((n, src_addr))) = wait {
-            if src_addr.ip() != target.ip() {
-                continue;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
             }
-            if n >= 12 && &rx[0..4] == OTA_MAGIC && rx[4] == (expected_cmd | OTA_CMD_ACK_MASK) {
-                let ok = rx[5];
-                let val = u32::from_le_bytes(rx[8..12].try_into().unwrap());
-                if ok == 0 {
-                    return Err(format!("Pico rejected OTA command {} (val={:#x})", expected_cmd, val));
+            match tokio::time::timeout(rem, sock.recv_from(&mut rx)).await {
+                Ok(Ok((n, src_addr))) => {
+                    if src_addr.ip() != target.ip() {
+                        continue;
+                    }
+                    if n >= 12 && &rx[0..4] == OTA_MAGIC && rx[4] == (expected_cmd | OTA_CMD_ACK_MASK) {
+                        let ok = rx[5];
+                        let val = u32::from_le_bytes(rx[8..12].try_into().unwrap());
+                        if ok == 0 {
+                            return Err(format!("Pico rejected OTA command {} (val={:#x})", expected_cmd, val));
+                        }
+                        if expected_val.is_some() && expected_val != Some(val) {
+                            continue;
+                        }
+                        return Ok(val);
+                    }
                 }
-                if expected_val.is_some() && expected_val != Some(val) {
-                    continue;
-                }
-                return Ok(val);
+                _ => break,
             }
         }
     }

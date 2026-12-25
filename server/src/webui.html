@@ -243,11 +243,11 @@
     gap: 0.55rem; margin-bottom: 0.7rem;
   }
   .pwr-kpi {
-    padding: 0.6rem 0.72rem; border-radius: var(--radius-sm);
+    padding: 0.6rem 0.72rem; border-radius: var(--r-sm);
     background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.065);
   }
   .pwr-kpi .k-lbl { font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-3); }
-  .pwr-kpi .k-val { font-family: var(--font-mono); font-size: 1.05rem; font-weight: 700; color: var(--ink-1); margin-top: 0.15rem; }
+  .pwr-kpi .k-val { font-family: var(--font-mono); font-size: 1.05rem; font-weight: 700; color: var(--ink); margin-top: 0.15rem; }
   .pwr-kpi .k-sub { font-size: 0.66rem; color: var(--ink-3); margin-top: 0.1rem; }
   .pwr-bar-wrap {
     height: 8px; border-radius: 999px; background: rgba(255,255,255,0.07);
@@ -263,7 +263,7 @@
   .pwr-row {
     display: grid; grid-template-columns: minmax(120px, 1.2fr) minmax(90px, 1fr) repeat(3, minmax(84px, auto));
     gap: 0.5rem; align-items: center; padding: 0.48rem 0.6rem;
-    border-radius: var(--radius-sm); background: rgba(255,255,255,0.022);
+    border-radius: var(--r-sm); background: rgba(255,255,255,0.022);
     border: 1px solid rgba(255,255,255,0.055); margin-bottom: 0.4rem;
   }
   @media (max-width: 780px) {
@@ -347,6 +347,8 @@
     position: sticky;
     top: var(--topbar-h);
     height: calc(100vh - var(--topbar-h));
+    z-index: 25;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1087,7 +1089,7 @@
 
   /* ── COMMAND PALETTE (Ctrl+K) ── */
   .cmd-backdrop {
-    position: fixed; inset: 0; z-index: 80;
+    position: fixed; inset: 0; z-index: 95;
     background: rgba(3,4,7,0.72);
     backdrop-filter: blur(8px);
     display: grid; place-items: start center;
@@ -1212,7 +1214,7 @@
       padding: 0.1rem 0.2rem;
     }
     .master-fader input[type=range] { flex: 1; width: auto; min-width: 0; height: 6px; padding: 0; }
-    .sleep-pop { left: 12px; right: 12px; width: auto; top: 72px; }
+    .sleep-pop { left: 12px; right: 12px; width: auto; top: auto; bottom: calc(74px + env(safe-area-inset-bottom)); }
 
     nav.rail {
       position: fixed;
@@ -1426,7 +1428,7 @@
       </div>
 
       <div class="stage-well">
-        <div id="low-bw-banner" class="hidden" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0.45rem;min-height:110px;padding:1rem;text-align:center;color:var(--txt-dim);font-size:0.82rem">
+        <div id="low-bw-banner" class="hidden" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0.45rem;min-height:110px;padding:1rem;text-align:center;color:var(--ink-2);font-size:0.82rem">
           <strong style="color:var(--amber,#f5b942);font-size:0.88rem">Low Bandwidth Mode Active</strong>
           <span id="low-bw-reason">Live preview animation paused to save mobile data.</span>
           <button class="btn btn-sm btn-ok" onclick="setLowBandwidthMode('off')">Resume Preview</button>
@@ -1528,10 +1530,8 @@
               Curve
               <select id="trans-style" class="inp" style="width:100%" onchange="cfg.transition_style=this.value;pushState()">
                 <option value="Crossfade">Crossfade</option>
-                <option value="SmoothEase">Smooth Ease</option>
-                <option value="Wipe">Wipe</option>
-                <option value="Dissolve">Dissolve</option>
-                <option value="Cut">Instant Cut</option>
+                <option value="Shift">Shift</option>
+                <option value="Push">Push</option>
               </select>
             </label>
           </div>
@@ -1640,10 +1640,10 @@
             <select id="merge-pin" class="inp"></select>
           </label>
           <label class="fld-label" style="flex-direction:column;align-items:flex-start;gap:0.2rem">LEDs
-            <input id="merge-cnt" class="inp mono" type="number" min="1" max="8800" value="50" style="width:76px">
+            <input id="merge-cnt" class="inp mono" type="number" min="1" max="400" value="50" style="width:76px">
           </label>
           <label class="fld-label" style="flex-direction:column;align-items:flex-start;gap:0.2rem">Skip
-            <input id="merge-skip" class="inp mono" type="number" min="0" max="10" value="0" style="width:62px">
+            <input id="merge-skip" class="inp mono" type="number" min="0" max="50" value="0" style="width:62px">
           </label>
           <label class="fld-label" style="align-self:flex-end;height:32px;cursor:pointer">
             <input id="merge-rev" class="sw" type="checkbox"> Rev
@@ -1663,7 +1663,7 @@
             <button class="btn btn-sm btn-amber" id="btn-test-blink-pf" onclick="toggleTestBlinkAll()">Test Pico Solid</button>
             <label class="fld-label">Pico <select id="find-pico-sel" class="inp" style="min-width:108px" onchange="if(finderActive){const c=nextAvailableFinderCh(0);if(c>=0){finderCh=c;lightFinderCh(c);}}"><option value="all">All Picos</option></select></label>
             <label class="fld-label">Color <input id="find-col" class="swatch-input" type="color" value="#ffff00"></label>
-            <label class="fld-label">LEDs <input id="find-len" class="inp mono" type="number" min="1" max="8800" value="50" style="width:72px"></label>
+            <label class="fld-label">LEDs <input id="find-len" class="inp mono" type="number" min="1" max="400" value="50" style="width:72px"></label>
             <button id="btn-find-start" class="btn btn-accent" onclick="startPinFinder()">Start Finder</button>
             <button id="btn-find-prev" class="btn hidden" onclick="finderPrev()">← Prev</button>
             <button id="btn-find-next" class="btn hidden" onclick="finderNext()">Not This One → Next</button>
@@ -2583,9 +2583,18 @@ function syncUI() {
   document.getElementById('sw-sync-recv').checked = !!cfg.sync_recv;
   document.getElementById('trans-ms').value = cfg.transition_ms ?? 700;
   if (cfg.transition_style) document.getElementById('trans-style').value = cfg.transition_style;
-  if (cfg.tz_offset_mins !== undefined) document.getElementById('tz-off').value = cfg.tz_offset_mins;
-  if (cfg.latitude !== undefined) document.getElementById('lat-val').value = cfg.latitude;
-  if (cfg.longitude !== undefined) document.getElementById('lon-val').value = cfg.longitude;
+  if (cfg.tz_offset_mins !== undefined) {
+    document.getElementById('tz-off').value = cfg.tz_offset_mins;
+    const stz = document.getElementById('sch-tz'); if (stz) stz.value = cfg.tz_offset_mins;
+  }
+  if (cfg.latitude !== undefined) {
+    document.getElementById('lat-val').value = cfg.latitude;
+    const slat = document.getElementById('sch-lat'); if (slat) slat.value = cfg.latitude;
+  }
+  if (cfg.longitude !== undefined) {
+    document.getElementById('lon-val').value = cfg.longitude;
+    const slon = document.getElementById('sch-lon'); if (slon) slon.value = cfg.longitude;
+  }
   document.getElementById('cfg-json').value = JSON.stringify(cfg, null, 2);
 
   const s = getActiveSeg();
@@ -2819,7 +2828,7 @@ function renderSegments() {
         <label>Grouping<input class="inp mono" type="number" min="1" value="${s.grouping}" onchange="cfg.segments[${idx}].grouping=+this.value;pushState()"></label>
         <label>Spacing<input class="inp mono" type="number" min="0" value="${s.spacing}" onchange="cfg.segments[${idx}].spacing=+this.value;pushState()"></label>
         <label>Effect #<input class="inp mono" type="number" min="0" max="343" value="${s.fx}" onchange="cfg.segments[${idx}].fx=+this.value;pushState()"></label>
-        <label>Palette #<input class="inp mono" type="number" min="0" max="875" value="${s.pal}" onchange="cfg.segments[${idx}].pal=+this.value;pushState()"></label>
+        <label>Palette #<input class="inp mono" type="number" min="0" max="999" value="${s.pal}" onchange="cfg.segments[${idx}].pal=+this.value;pushState()"></label>
         <label>Speed<input class="inp mono" type="number" min="0" max="255" value="${s.sx}" onchange="cfg.segments[${idx}].sx=+this.value;pushState()"></label>
         <label>Intensity<input class="inp mono" type="number" min="0" max="255" value="${s.ix}" onchange="cfg.segments[${idx}].ix=+this.value;pushState()"></label>
         <label>Brightness<input class="inp mono" type="number" min="0" max="255" value="${s.bri}" onchange="cfg.segments[${idx}].bri=+this.value;pushState()"></label>
@@ -2920,6 +2929,9 @@ async function saveDailySchedule() {
   };
   const r = await fetch('/api/schedules', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) }).then(x=>x.json());
   cfg.latitude = lat; cfg.longitude = lon; cfg.tz_offset_mins = tz; cfg.solar_auto_daily = autoDaily;
+  const lv = document.getElementById('lat-val'); if (lv) lv.value = lat;
+  const lnv = document.getElementById('lon-val'); if (lnv) lnv.value = lon;
+  const tv = document.getElementById('tz-off'); if (tv) tv.value = tz;
   const pill = document.getElementById('sch-solar-pill');
   if (pill && r.sunrise && r.sunset) pill.textContent = `Sunset ${r.sunset} · Sunrise ${r.sunrise}`;
   showToast(en ? `Schedule saved — ON ${onTrig === 'Clock' ? payload.schedules[0].hour+':'+String(payload.schedules[0].minute).padStart(2,'0') : onTrig}, OFF ${offTrig === 'Clock' ? payload.schedules[1].hour+':'+String(payload.schedules[1].minute).padStart(2,'0') : offTrig}` : 'Daily schedule disabled');
@@ -5062,7 +5074,7 @@ function renderPowerControls() {
       <div style="display:flex;flex-wrap:wrap;gap:0.5rem">` +
       groups.map(g => {
         const ga = ((psuMap[g] || psuMap[String(g)] || 0) / 1000).toFixed(1);
-        return `<label class="fld-label" style="font-size:0.7rem;background:rgba(255,255,255,0.03);padding:0.32rem 0.5rem;border-radius:var(--radius-sm);border:1px solid rgba(255,255,255,0.06)">PSU ${g} Max A <input id="pwr-psu-${g}" class="inp" type="number" min="0" step="1" value="${ga}" style="width:68px;padding:0.2rem 0.35rem;font-family:var(--font-mono);font-size:0.74rem;margin-left:0.3rem"></label>`;
+        return `<label class="fld-label" style="font-size:0.7rem;background:rgba(255,255,255,0.03);padding:0.32rem 0.5rem;border-radius:var(--r-sm);border:1px solid rgba(255,255,255,0.06)">PSU ${g} Max A <input id="pwr-psu-${g}" class="inp" type="number" min="0" step="1" value="${ga}" style="width:68px;padding:0.2rem 0.35rem;font-family:var(--font-mono);font-size:0.74rem;margin-left:0.3rem"></label>`;
       }).join('') + `</div>`;
   }
 }

@@ -216,6 +216,10 @@ static void __no_inline_not_in_flash_func(ota_apply_and_reboot)(uint32_t total_l
     }
 }
 
+bool ota_is_active(void) {
+    return ota_active;
+}
+
 bool ota_handle_packet(
     uint8_t sock,
     const uint8_t *buf,

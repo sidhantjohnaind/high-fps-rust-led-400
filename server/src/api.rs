@@ -203,8 +203,9 @@ async fn get_ledmap(State(st): State<AppState>) -> Json<LedMap> {
 }
 
 async fn set_ledmap(State(st): State<AppState>, Json(map): Json<LedMap>) -> Json<LedMap> {
-    st.ledmap.store(Arc::new(map.clone()));
+    let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     save_atomic_logged(Path::new("data/ledmap.json"), &map);
+    st.ledmap.store(Arc::new(map.clone()));
     Json(map)
 }
 
@@ -437,8 +438,9 @@ async fn set_media(
     State(st): State<AppState>,
     Json(new_media): Json<TextMediaState>,
 ) -> Json<TextMediaState> {
-    st.media.store(Arc::new(new_media.clone()));
+    let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     save_atomic_logged(Path::new("data/media.json"), &new_media);
+    st.media.store(Arc::new(new_media.clone()));
     Json(new_media)
 }
 
@@ -499,6 +501,7 @@ async fn upload_gif(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut media = (**st.media.load()).clone();
     media.gif = GifAnimation {
         width: w,
@@ -506,8 +509,8 @@ async fn upload_gif(
         frame_delay_ms: delay_ms,
         frames,
     };
-    st.media.store(Arc::new(media.clone()));
     save_atomic_logged(Path::new("data/media.json"), &media);
+    st.media.store(Arc::new(media.clone()));
     Ok(Json(media))
 }
 
@@ -698,45 +701,54 @@ async fn post_pico_config(
             {
                 let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
                 let mut fresh = (**st.config.load()).clone();
-                let mut board_base = 0usize;
-                let mut old_lens = vec![0u16; 22];
-                let mut found = false;
-                for (i, o) in fresh.outputs.iter().enumerate() {
-                    if i == idx {
-                        old_lens = if !o.pin_lengths.is_empty() {
-                            o.pin_lengths.clone()
-                        } else {
-                            let mut v = vec![0u16; 22];
-                            for p in 0..o.pins.min(22) {
-                                v[p] = o.leds_per_pin as u16;
-                            }
-                            v
-                        };
-                        found = true;
-                        break;
-                    }
-                    board_base += o.led_count;
+                let mut new_ledmap = (**st.ledmap.load()).clone();
+                let target_idx = fresh
+                    .outputs
+                    .iter()
+                    .position(|o| extract_ip(&o.addr) == ip)
+                    .or_else(|| (idx < fresh.outputs.len()).then_some(idx));
+                let Some(t_idx) = target_idx else {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "ok": false, "error": "Pico output list changed during update" })),
+                    );
+                };
+                let (fresh_locked, _) = locked_pins_for_pico(&fresh, &new_ledmap, t_idx);
+                if !fresh_locked.is_empty() {
+                    return (
+                        StatusCode::LOCKED,
+                        Json(json!({ "ok": false, "locked": true, "error": format!("Pico {} has locked pin(s) {:?}", t_idx + 1, fresh_locked) })),
+                    );
                 }
+                let board_base: usize = fresh.outputs.iter().take(t_idx).map(|o| o.led_count).sum();
+                let old_lens = if !fresh.outputs[t_idx].pin_lengths.is_empty() {
+                    fresh.outputs[t_idx].pin_lengths.clone()
+                } else {
+                    let mut v = vec![0u16; 22];
+                    for p in 0..fresh.outputs[t_idx].pins.min(22) {
+                        v[p] = fresh.outputs[t_idx].leds_per_pin as u16;
+                    }
+                    v
+                };
                 let mut new_lens = vec![0u16; 22];
                 for p in 0..(req.pins as usize).min(22) {
                     new_lens[p] = req.leds_per_pin;
                 }
-                if let Some(o) = fresh.outputs.get_mut(idx) {
+                {
+                    let o = &mut fresh.outputs[t_idx];
                     o.pins = req.pins as usize;
                     o.leds_per_pin = req.leds_per_pin as usize;
                     o.pin_lengths.clear();
                     o.led_count = total;
                 }
                 fresh.apply_auto_fps();
-                st.config.store(Arc::new(fresh.clone()));
+                let map_changed = remap_ledmap_for_pin_lengths(&mut new_ledmap, board_base, &old_lens, &new_lens);
                 save_atomic_logged(Path::new("data/cfg.json"), &fresh);
-                if found {
-                    let mut new_ledmap = (**st.ledmap.load()).clone();
-                    if remap_ledmap_for_pin_lengths(&mut new_ledmap, board_base, &old_lens, &new_lens) {
-                        st.ledmap.store(Arc::new(new_ledmap.clone()));
-                        save_atomic_logged(Path::new("data/ledmap.json"), &new_ledmap);
-                    }
+                if map_changed {
+                    save_atomic_logged(Path::new("data/ledmap.json"), &new_ledmap);
+                    st.ledmap.store(Arc::new(new_ledmap));
                 }
+                st.config.store(Arc::new(fresh.clone()));
                 (
                     StatusCode::OK,
                     Json(json!({ "ok": true, "ip": ip, "pins": req.pins, "leds_per_pin": req.leds_per_pin, "led_count": total, "target_fps": fresh.target_fps, "auto_fps": fresh.auto_fps })),
@@ -793,7 +805,11 @@ fn remap_ledmap_for_pin_lengths(
             return phys;
         }
         if phys >= old_end {
-            return (phys as isize + delta).max(0) as usize;
+            let shifted = phys as isize + delta;
+            if shifted < 0 || (shifted as usize) >= TOTAL_LEDS {
+                return TOTAL_LEDS;
+            }
+            return shifted as usize;
         }
         let rel = phys - board_base;
         for p in 0..n_pins {
@@ -804,7 +820,7 @@ fn remap_ledmap_for_pin_lengths(
                 if in_pin < new_l {
                     return board_base + new_starts[p] + in_pin;
                 }
-                return board_base + new_starts[p];
+                return TOTAL_LEDS;
             }
         }
         phys
@@ -865,38 +881,48 @@ async fn post_pico_pin_lengths(
             {
                 let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
                 let mut fresh = (**st.config.load()).clone();
-                let fresh_board_base: usize = fresh.outputs.iter().take(idx).map(|o| o.led_count).sum();
-                let fresh_cur_lens: Vec<u16> = fresh
+                let mut new_ledmap = (**st.ledmap.load()).clone();
+                let target_idx = fresh
                     .outputs
-                    .get(idx)
-                    .map(|o| {
-                        if !o.pin_lengths.is_empty() {
-                            o.pin_lengths.clone()
-                        } else {
-                            let mut v = vec![0u16; 22];
-                            for p in 0..o.pins.min(22) {
-                                v[p] = o.leds_per_pin as u16;
-                            }
-                            v
-                        }
-                    })
-                    .unwrap_or_else(|| cur_lens.clone());
-                if let Some(o) = fresh.outputs.get_mut(idx) {
+                    .iter()
+                    .position(|o| extract_ip(&o.addr) == ip)
+                    .or_else(|| (idx < fresh.outputs.len()).then_some(idx));
+                let Some(t_idx) = target_idx else {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "ok": false, "error": "Pico output list changed during update" })),
+                    );
+                };
+                let (fresh_locked, fresh_cur_lens) = locked_pins_for_pico(&fresh, &new_ledmap, t_idx);
+                for p in fresh_locked {
+                    let old_len = fresh_cur_lens.get(p).copied().unwrap_or(0);
+                    let new_len = req.lengths.get(p).copied().unwrap_or(0);
+                    if old_len != new_len {
+                        return (
+                            StatusCode::LOCKED,
+                            Json(json!({ "ok": false, "locked": true, "error": format!("Cannot change locked pin ch {} on Pico {} ({} → {})", p, t_idx + 1, old_len, new_len) })),
+                        );
+                    }
+                }
+                let fresh_board_base: usize = fresh.outputs.iter().take(t_idx).map(|o| o.led_count).sum();
+                {
+                    let o = &mut fresh.outputs[t_idx];
                     o.pins = active_pins;
                     o.leds_per_pin = max_l as usize;
                     o.pin_lengths = req.lengths.clone();
                     o.led_count = total as usize;
                 }
-                let mut new_ledmap = (**st.ledmap.load()).clone();
-                if !req.skip_remap
-                    && remap_ledmap_for_pin_lengths(&mut new_ledmap, fresh_board_base, &fresh_cur_lens, &req.lengths)
-                {
-                    st.ledmap.store(Arc::new(new_ledmap.clone()));
+                let map_changed = !req.skip_remap
+                    && remap_ledmap_for_pin_lengths(&mut new_ledmap, fresh_board_base, &fresh_cur_lens, &req.lengths);
+                fresh.apply_auto_fps();
+                if map_changed {
                     save_atomic_logged(Path::new("data/ledmap.json"), &new_ledmap);
                 }
-                fresh.apply_auto_fps();
-                st.config.store(Arc::new(fresh.clone()));
                 save_atomic_logged(Path::new("data/cfg.json"), &fresh);
+                if map_changed {
+                    st.ledmap.store(Arc::new(new_ledmap));
+                }
+                st.config.store(Arc::new(fresh.clone()));
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -1082,7 +1108,10 @@ pub fn compute_mapping_health(cfg: &EngineConfig, ledmap: &LedMap) -> (bool, Opt
             if let Some(&actual_phys) = ledmap.map.get(seg.start) {
                 let base = calc_start(first_pin.ch) + first_pin.skip.min(50);
                 let expected_phys = if first_pin.rev {
-                    base + first_pin.cnt.clamp(1, 400).saturating_sub(1)
+                    base + first_pin
+                        .cnt
+                        .clamp(1, 400 - first_pin.skip.min(50))
+                        .saturating_sub(1)
                 } else {
                     base
                 };
@@ -1264,7 +1293,7 @@ async fn apply_bundle(st: &AppState, bundle: &SettingsBundle) {
         if !out.pin_lengths.is_empty() {
             let lens: Vec<u16> = out.pin_lengths.iter().copied().collect();
             let _ = push_pico_pin_lengths(&ip, &lens).await;
-        } else if out.pins > 0 && out.leds_per_pin > 0 {
+        } else if out.pins > 0 && out.pins <= 22 && out.leds_per_pin > 0 && out.leds_per_pin <= 400 {
             let _ = push_pico_config(&ip, out.pins as u8, out.leds_per_pin as u16).await;
         }
     }
@@ -1478,7 +1507,9 @@ async fn post_chains(
             let b_idx = p.ch / per_board;
             let pin_idx = p.ch % per_board;
             if let Some(lens) = new_lens_per_board.get_mut(b_idx) {
-                let needed = (p.cnt.min(400) + p.skip.min(50)).min(400) as u16;
+                let skip = p.skip.min(50);
+                let cnt = p.cnt.clamp(1, 400 - skip);
+                let needed = (cnt + skip) as u16;
                 if needed > lens[pin_idx] {
                     lens[pin_idx] = needed;
                 }
@@ -1622,7 +1653,7 @@ async fn post_chains(
                         clones_arr.push(Vec::new());
                     }
                     for (m_idx, seq) in member_seqs.iter().enumerate().skip(1) {
-                        let p_shift = (m_idx * gd.shift) % g_len.max(1);
+                        let p_shift = m_idx.saturating_mul(gd.shift) % g_len.max(1);
                         for (off, &phys) in seq.iter().enumerate() {
                             let target = start + ((off + p_shift) % g_len);
                             clones_arr[target].push(phys);
@@ -1715,7 +1746,7 @@ async fn post_chains(
                 clones_arr.push(Vec::new());
             }
             for (p_idx, seq) in pin_seqs.iter().enumerate().skip(1) {
-                let p_shift = (p_idx * c.shift) % c_len.max(1);
+                let p_shift = p_idx.saturating_mul(c.shift) % c_len.max(1);
                 for (off, &phys) in seq.iter().enumerate() {
                     let target = start + ((off + p_shift) % c_len);
                     clones_arr[target].push(phys);
@@ -1758,9 +1789,10 @@ async fn post_chains(
 
     let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut fresh = (**st.config.load()).clone();
-    // Merge only layout fields owned by post_chains so concurrent bri/on/fx/nightlight edits survive
-    for (idx, updated_out) in cfg.outputs.iter().enumerate() {
-        if let Some(target_out) = fresh.outputs.get_mut(idx) {
+    // Merge only layout fields owned by post_chains (matched by IP) so concurrent edits survive
+    for updated_out in &cfg.outputs {
+        let uip = extract_ip(&updated_out.addr);
+        if let Some(target_out) = fresh.outputs.iter_mut().find(|o| extract_ip(&o.addr) == uip) {
             target_out.pins = updated_out.pins;
             target_out.leds_per_pin = updated_out.leds_per_pin;
             target_out.pin_lengths = updated_out.pin_lengths.clone();
@@ -1770,7 +1802,28 @@ async fn post_chains(
     fresh.chains = req.chains.clone();
     fresh.chain_groups = req.chain_groups.clone();
     if !new_segs.is_empty() {
-        fresh.segments = new_segs.clone();
+        let old_fresh_segs = fresh.segments.clone();
+        fresh.segments = new_segs
+            .into_iter()
+            .map(|mut ns| {
+                if let Some(cur) = old_fresh_segs.iter().find(|s| s.name == ns.name) {
+                    ns.on = cur.on;
+                    ns.bri = cur.bri;
+                    ns.fx = cur.fx;
+                    ns.pal = cur.pal;
+                    ns.sx = cur.sx;
+                    ns.ix = cur.ix;
+                    ns.col = cur.col;
+                    ns.blend = cur.blend;
+                    ns.reverse = cur.reverse;
+                    ns.mirror = cur.mirror;
+                    ns.grouping = cur.grouping;
+                    ns.spacing = cur.spacing;
+                    ns.offset = cur.offset;
+                }
+                ns
+            })
+            .collect();
     }
     if let Err(e) = save_atomic(Path::new("data/ledmap.json"), &new_ledmap) {
         return (

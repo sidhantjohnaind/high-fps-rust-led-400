@@ -11,6 +11,9 @@
 // Load saved runtime pin/LED config from flash (if valid) into g_num_channels / g_leds_per_ch.
 void ota_load_saved_config(void);
 
+// Returns true while a firmware OTA upload is in progress (so DHCP retry stays out of the way).
+bool ota_is_active(void);
+
 // Return true if firmware should stop normal loop (rebooting into new image)
 // Sets *cfg_changed = true if runtime pins/leds_per_ch changed live via OTA_CMD_CFG.
 bool ota_handle_packet(

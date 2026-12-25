@@ -75,9 +75,11 @@ fn loopback_dual_pico_interleaved_400fps() {
 fn realtime_artnet_e131_tpm2_drgb_takeover() {
     let ch = RealtimeChannel::new(TOTAL_LEDS);
 
-    // Art-Net packet
+    // Art-Net OpDmx (0x5000 LE) packet
     let mut artnet = vec![0u8; 18 + 6];
     artnet[0..8].copy_from_slice(b"Art-Net\0");
+    artnet[8] = 0x00;
+    artnet[9] = 0x50;
     artnet[16] = 0;
     artnet[17] = 6;
     artnet[18..24].copy_from_slice(&[10, 20, 30, 40, 50, 60]);

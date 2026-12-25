@@ -1397,13 +1397,13 @@ fn mode_image(ctx: &mut SegFxCtx) {
             if is_matrix_ctx(ctx) {
                 for y in 0..ctx.height {
                     for x in 0..ctx.width {
-                        let rgb = media.render_gif_pixel(x, y, frame_idx);
+                        let rgb = media.render_gif_pixel_at_fps(x, y, frame_idx, 42);
                         ctx.set_pixel_color_xy(x as i32, y as i32, rgb_to_color(rgb));
                     }
                 }
             } else {
                 for i in 0..ctx.len {
-                    let rgb = media.render_gif_pixel(i, 0, frame_idx);
+                    let rgb = media.render_gif_pixel_at_fps(i, 0, frame_idx, 42);
                     ctx.set_pixel_color(i, rgb_to_color(rgb));
                 }
             }
@@ -2024,7 +2024,7 @@ fn mode_halloween_eyes(ctx: &mut SegFxCtx) {
     let mut blink_end_time = rd_u32(&ctx.state.data, 10);
     let mut row_y = rd_u16(&ctx.state.data, 14);
 
-    let elapsed_time = ctx.now_ms.wrapping_sub(start_time).min(u16::MAX as u32);
+    let mut elapsed_time = ctx.now_ms.wrapping_sub(start_time).min(u16::MAX as u32);
     let ix = ctx.intensity as u32;
     let spd = ctx.speed as u32;
 
@@ -2037,11 +2037,11 @@ fn mode_halloween_eyes(ctx: &mut SegFxCtx) {
         }
         duration = 128 + ctx.state.hw_random16_lim((ix * 64).min(u16::MAX as u32) as u16) as u32;
         start_time = ctx.now_ms;
+        elapsed_time = 0;
         state = EYE_ON;
     }
 
     if state == EYE_ON {
-        let elapsed_time = ctx.now_ms.wrapping_sub(start_time).min(u16::MAX as u32);
         let start_2nd = start_pos as usize + eye_width + eye_space;
         duration = duration.min(128 + ix * 64).max(1);
         let fade_in = (elapsed_time.saturating_mul(256 * 8)) / duration;
