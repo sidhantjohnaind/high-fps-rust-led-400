@@ -434,6 +434,7 @@ pub struct AutomationRuntime {
     pub last_random_id: Option<u8>,
     pub nightlight_start_bri: Option<u8>,
     pub nightlight_elapsed_ms: u64,
+    pub nightlight_last_started_ms: u64,
     pub last_schedule_minute: Option<(u8, u8)>,
 }
 
@@ -545,9 +546,27 @@ impl AutomationRuntime {
         let minute = (local_mins % 60) as u8;
         let mut changed = false;
 
-        // 1. Nightlight dimming curve
+        // 1. Nightlight dimming curve (resets cleanly on re-trigger and resumes across restarts)
         if cfg.nightlight.on {
-            let start_bri = *self.nightlight_start_bri.get_or_insert(cfg.bri);
+            if self.nightlight_start_bri.is_none()
+                || (cfg.nightlight.started_epoch_ms != 0
+                    && self.nightlight_last_started_ms != cfg.nightlight.started_epoch_ms)
+            {
+                self.nightlight_last_started_ms = cfg.nightlight.started_epoch_ms;
+                self.nightlight_start_bri = Some(cfg.bri);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.nightlight_elapsed_ms = if cfg.nightlight.started_epoch_ms > 0
+                    && now_ms >= cfg.nightlight.started_epoch_ms
+                {
+                    now_ms - cfg.nightlight.started_epoch_ms
+                } else {
+                    0
+                };
+            }
+            let start_bri = self.nightlight_start_bri.unwrap_or(cfg.bri);
             self.nightlight_elapsed_ms += dt_ms;
             let total_ms = (cfg.nightlight.dur_mins.max(1) as u64) * 60_000;
             if self.nightlight_elapsed_ms >= total_ms {
@@ -559,6 +578,7 @@ impl AutomationRuntime {
                 cfg.nightlight.started_epoch_ms = 0;
                 self.nightlight_start_bri = None;
                 self.nightlight_elapsed_ms = 0;
+                self.nightlight_last_started_ms = 0;
                 changed = true;
             } else if cfg.nightlight.fade {
                 let prog = (self.nightlight_elapsed_ms * 256) / total_ms;
@@ -573,6 +593,7 @@ impl AutomationRuntime {
         } else {
             self.nightlight_start_bri = None;
             self.nightlight_elapsed_ms = 0;
+            self.nightlight_last_started_ms = 0;
         }
 
         // 2. Active Global Playlist cycling (with optional gap_secs release to local playlists)

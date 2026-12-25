@@ -990,6 +990,20 @@ pub fn compute_mapping_health(cfg: &EngineConfig, ledmap: &LedMap) -> (bool, Opt
             )),
         );
     }
+    for (log_idx, extra) in ledmap.clones.iter().enumerate() {
+        if let Some(&phys_idx) = extra
+            .iter()
+            .find(|&&p| p != TOTAL_LEDS && p >= total_out_leds)
+        {
+            return (
+                false,
+                Some(format!(
+                    "ledmap.clones[{}] points to physical index {} (>= {} output LEDs) — click Save & Apply",
+                    log_idx, phys_idx, total_out_leds
+                )),
+            );
+        }
+    }
 
     if cfg.chains.is_empty() {
         return (true, None);
@@ -1558,8 +1572,9 @@ async fn post_chains(
     let flatten_chain = |c: &ChainDef| -> Vec<usize> {
         let mut seq = Vec::new();
         for p in &c.pins {
-            let cnt = p.cnt.clamp(1, 400);
-            let base = calc_start(p.ch) + p.skip.min(50);
+            let skip = p.skip.min(50);
+            let cnt = p.cnt.clamp(1, 400 - skip);
+            let base = calc_start(p.ch) + skip;
             if p.rev {
                 for i in (0..cnt).rev() {
                     seq.push(base + i);
@@ -1672,7 +1687,12 @@ async fn post_chains(
 
         let start = cursor;
         if c.mode == "parallel" {
-            let c_len = c.pins.iter().map(|p| p.cnt.clamp(1, 400)).max().unwrap_or(0);
+            let c_len = c
+                .pins
+                .iter()
+                .map(|p| p.cnt.clamp(1, 400 - p.skip.min(50)))
+                .max()
+                .unwrap_or(0);
             if c_len == 0 {
                 continue;
             }
@@ -1680,8 +1700,9 @@ async fn post_chains(
                 .pins
                 .iter()
                 .map(|p| {
-                    let cnt = p.cnt.clamp(1, 400);
-                    let base = calc_start(p.ch) + p.skip.min(50);
+                    let skip = p.skip.min(50);
+                    let cnt = p.cnt.clamp(1, 400 - skip);
+                    let base = calc_start(p.ch) + skip;
                     if p.rev {
                         (0..cnt).rev().map(|i| base + i).collect()
                     } else {
@@ -1735,21 +1756,30 @@ async fn post_chains(
         new_ledmap.matrix_2d = m2d;
     }
 
-    cfg.chains = req.chains.clone();
-    cfg.chain_groups = req.chain_groups.clone();
-    if !new_segs.is_empty() {
-        cfg.segments = new_segs.clone();
-    }
-
     let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fresh = (**st.config.load()).clone();
+    // Merge only layout fields owned by post_chains so concurrent bri/on/fx/nightlight edits survive
+    for (idx, updated_out) in cfg.outputs.iter().enumerate() {
+        if let Some(target_out) = fresh.outputs.get_mut(idx) {
+            target_out.pins = updated_out.pins;
+            target_out.leds_per_pin = updated_out.leds_per_pin;
+            target_out.pin_lengths = updated_out.pin_lengths.clone();
+            target_out.led_count = updated_out.led_count;
+        }
+    }
+    fresh.chains = req.chains.clone();
+    fresh.chain_groups = req.chain_groups.clone();
+    if !new_segs.is_empty() {
+        fresh.segments = new_segs.clone();
+    }
     if let Err(e) = save_atomic(Path::new("data/ledmap.json"), &new_ledmap) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": format!("Failed to save ledmap.json: {}", e) })),
         );
     }
-    cfg.apply_auto_fps();
-    if let Err(e) = save_atomic(Path::new("data/cfg.json"), &cfg) {
+    fresh.apply_auto_fps();
+    if let Err(e) = save_atomic(Path::new("data/cfg.json"), &fresh) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": format!("Failed to save cfg.json: {}", e) })),
@@ -1757,7 +1787,8 @@ async fn post_chains(
     }
 
     st.ledmap.store(Arc::new(new_ledmap.clone()));
-    st.config.store(Arc::new(cfg.clone()));
+    st.config.store(Arc::new(fresh.clone()));
+    let cfg = fresh;
 
     (
         StatusCode::OK,
