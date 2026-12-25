@@ -789,7 +789,7 @@ fn remap_ledmap_for_pin_lengths(
     }
 
     let remap_one = |phys: usize| -> usize {
-        if phys < board_base {
+        if phys < board_base || phys >= TOTAL_LEDS {
             return phys;
         }
         if phys >= old_end {
