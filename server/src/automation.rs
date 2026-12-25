@@ -471,9 +471,20 @@ pub fn current_weekday_bit(tz_offset_mins: i16) -> u8 {
 pub fn solar_times_mins(day_of_year: u16, lat: f32, lon: f32, tz_offset_mins: i16) -> (u16, u16) {
     let gamma = 2.0 * std::f32::consts::PI * (day_of_year as f32 - 1.0) / 365.0;
     let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin();
-    let lat_rad = lat.to_radians();
-    let cos_ha = (-0.01454 - lat_rad.sin() * decl.sin()) / (lat_rad.cos() * decl.cos());
-    let ha_deg = (cos_ha.clamp(-0.999, 0.999) as f64).acos().to_degrees() as f32;
+    let lat_rad = lat.clamp(-89.9, 89.9).to_radians();
+    let denom = lat_rad.cos() * decl.cos();
+    let safe_denom = if denom.is_finite() && denom.abs() > 1e-6 {
+        denom
+    } else {
+        1e-6
+    };
+    let raw_cos_ha = (-0.01454 - lat_rad.sin() * decl.sin()) / safe_denom;
+    let cos_ha = if raw_cos_ha.is_finite() {
+        raw_cos_ha.clamp(-0.999, 0.999)
+    } else {
+        0.0
+    };
+    let ha_deg = (cos_ha as f64).acos().to_degrees() as f32;
     let solar_noon_utc = 720.0 - 4.0 * lon;
     let sunrise_local = (solar_noon_utc - 4.0 * ha_deg + tz_offset_mins as f32).rem_euclid(1440.0) as u16;
     let sunset_local = (solar_noon_utc + 4.0 * ha_deg + tz_offset_mins as f32).rem_euclid(1440.0) as u16;

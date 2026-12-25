@@ -451,6 +451,10 @@ async fn upload_gif(
     let mut decoder = opts.read_info(&body[..]).map_err(|_| StatusCode::BAD_REQUEST)?;
     let w = decoder.width() as usize;
     let h = decoder.height() as usize;
+    if w == 0 || h == 0 || w > 512 || h > 512 || w.saturating_mul(h) > 16_384 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut canvas = vec![[0u8; 3]; w * h];
     let mut frames = Vec::new();
     let mut delay_ms = 100u32;
 
@@ -458,11 +462,35 @@ async fn upload_gif(
         if frame.delay > 0 {
             delay_ms = (frame.delay as u32) * 10;
         }
-        let mut rgb_frame = vec![[0u8; 3]; w * h];
-        for (i, px) in frame.buffer.chunks_exact(4).take(w * h).enumerate() {
-            rgb_frame[i] = [px[0], px[1], px[2]];
+        let fx = frame.left as usize;
+        let fy = frame.top as usize;
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
+        for row in 0..fh {
+            let dy = fy + row;
+            if dy >= h {
+                break;
+            }
+            for col in 0..fw {
+                let dx = fx + col;
+                if dx >= w {
+                    break;
+                }
+                let src_off = (row * fw + col) * 4;
+                if src_off + 3 >= frame.buffer.len() {
+                    break;
+                }
+                let a = frame.buffer[src_off + 3];
+                if a > 0 {
+                    canvas[dy * w + dx] = [
+                        frame.buffer[src_off],
+                        frame.buffer[src_off + 1],
+                        frame.buffer[src_off + 2],
+                    ];
+                }
+            }
         }
-        frames.push(rgb_frame);
+        frames.push(canvas.clone());
         if frames.len() >= 120 {
             break;
         }
@@ -1662,7 +1690,7 @@ async fn post_chains(
                 })
                 .collect();
             for off in 0..c_len {
-                map_arr.push(*pin_seqs[0].get(off).unwrap_or(&0));
+                map_arr.push(pin_seqs[0].get(off).copied().unwrap_or(TOTAL_LEDS));
                 clones_arr.push(Vec::new());
             }
             for (p_idx, seq) in pin_seqs.iter().enumerate().skip(1) {
