@@ -58,7 +58,7 @@ pub fn publish_ha_discovery_mqtt(broker: &str, topic: &str) -> std::io::Result<(
         "brightness": true,
         "rgb": true,
         "effect": true,
-        "effect_list": &EFFECT_NAMES[..20],
+        "effect_list": &EFFECT_NAMES,
     })
     .to_string();
 
@@ -94,14 +94,14 @@ pub fn spawn_hyperion_listener(rt_chan: Arc<RealtimeChannel>) {
                 return;
             };
             let mut buf = [0u8; 2048];
+            let mut pkt = [0u8; 2050];
+            pkt[0] = 2;
+            pkt[1] = 1;
             while let Ok((len, _)) = sock.recv_from(&mut buf) {
                 if len >= 3 {
-                    // Raw RGB stream mapped via DRGB framing
-                    let mut pkt = Vec::with_capacity(2 + len);
-                    pkt.push(2);
-                    pkt.push(1);
-                    pkt.extend_from_slice(&buf[..len]);
-                    rt_chan.ingest(&pkt, "UDP-RGB");
+                    // Raw RGB stream mapped via DRGB framing (reused stack buffer)
+                    pkt[2..2 + len].copy_from_slice(&buf[..len]);
+                    rt_chan.ingest(&pkt[..2 + len], "UDP-RGB");
                 }
             }
         })
@@ -124,10 +124,14 @@ pub fn broadcast_udp_sync(cfg: &ArcSwap<EngineConfig>) {
             pkt[3] = seg.col[0][0];
             pkt[4] = seg.col[0][1];
             pkt[5] = seg.col[0][2];
-            pkt[8] = seg.fx as u8;
+            pkt[8] = seg.fx.min(255) as u8;
             pkt[9] = seg.sx;
             pkt[10] = seg.ix;
-            pkt[19] = seg.pal as u8;
+            pkt[19] = seg.pal.min(255) as u8;
+            // Store extended 16-bit effect ID (>255) in reserved bytes 24..26
+            let fx_ext = (seg.fx.min(u16::MAX as usize) as u16).to_le_bytes();
+            pkt[24] = fx_ext[0];
+            pkt[25] = fx_ext[1];
         }
         let _ = sock.send_to(&pkt, ("255.255.255.255", UDP_SYNC_PORT));
     }
