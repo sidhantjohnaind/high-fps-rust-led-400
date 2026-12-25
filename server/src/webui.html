@@ -2079,8 +2079,19 @@
 let cfg = {}, effects = [], palettes = [], media = null;
 let pfFrame = 0, pfDrawing = false, viewMode = 0, shaderMode = 0, fxCat = 'all', activeWell = 0, activeSegIdx = 0;
 let highlightSelectedSeg = true, segCanvases = [], lastRgbFrame = null;
-let favFx = JSON.parse(localStorage.getItem('hfrl_fav_fx') || '[9,32,51,42,209,235]');
-let pinNames = JSON.parse(localStorage.getItem('hfrl_pin_names') || '{}');
+function safeLsGetJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+function safeLsGet(key, fallback) {
+  try { return localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; }
+}
+let favFx = safeLsGetJson('hfrl_fav_fx', [9,32,51,42,209,235]);
+let pinNames = safeLsGetJson('hfrl_pin_names', {});
 let allPinGpios = [];
 let chains = [{ name: 'Chain 1', group: '', pins: [] }];
 let chainGroups = [];
@@ -2089,7 +2100,7 @@ let activeChainIdx = 0;
 let activeChainGroup = '__all__';
 let mergePins = chains[0].pins;
 let finderActive = false, finderCh = 0, finderSaved = null, finderPinLabels = [];
-let finderExceptions = JSON.parse(localStorage.getItem('hfrl_finder_exc') || '[]');
+let finderExceptions = safeLsGetJson('hfrl_finder_exc', []);
 let allPresets = [];
 let plEntries = [{ preset_id: 1, dur_ds: 50, transition_ds: 7 }, { preset_id: 2, dur_ds: 50, transition_ds: 7 }];
 let lagFilter = 'all', lagAutoPoll = true, lastSeenLagTotal = -1, lastLagData = null;
@@ -2250,8 +2261,8 @@ function renderSegStageStructure() {
     const badge = isSel ? '<span class="chip-sel">SEL</span>' : (!s.on ? '<span class="chip-mute">MUTE</span>' : '');
     return `<div class="${cls}" onclick="selectActiveSeg(${i})">
       <div class="seg-row-meta">
-        <div class="seg-row-title">${title} ${badge}</div>
-        <div class="seg-row-sub">${s.len} LEDs [${s.start}–${s.start+s.len-1}] · ${fxName}</div>
+        <div class="seg-row-title">${escHtml(title)} ${badge}</div>
+        <div class="seg-row-sub">${s.len} LEDs [${s.start}–${s.start+s.len-1}] · ${escHtml(fxName)}</div>
       </div>
       <div class="channel-bezel"><canvas class="seg-row-canvas" id="seg-cv-${i}" width="760" height="24"></canvas></div>
     </div>`;
@@ -2508,18 +2519,21 @@ function onFpsSelectChange(val) {
 let pushTimer = null;
 let pushInFlight = false;
 let pushPending = false;
+let cfgLocalGen = 0;
 async function pushState() {
   clearTimeout(pushTimer);
+  cfgLocalGen++;
   if (pushInFlight) { pushPending = true; return; }
   pushInFlight = true;
   try {
     do {
       pushPending = false;
+      const sendGen = cfgLocalGen;
       const body = JSON.stringify(cfg);
       const r = await fetch('/json/state', {
         method: 'POST', headers: {'Content-Type':'application/json'}, body
       });
-      if (r.ok && !pushPending) {
+      if (r.ok && !pushPending && sendGen === cfgLocalGen) {
         cfg = await r.json();
         syncUI();
       }
@@ -2596,7 +2610,7 @@ function syncUI() {
     muteBtn.textContent = s.on ? 'Active' : 'Muted';
     muteBtn.className = 'btn btn-sm ' + (s.on ? 'btn-ok' : 'btn-bad');
     const activeFxEl = document.getElementById('active-fx-lbl');
-    activeFxEl.innerHTML = `${effects[s.fx] || 'FX'} #${s.fx}${isParticleFx(s.fx) ? PS_ICON_HTML : ''}`;
+    activeFxEl.innerHTML = `${escHtml(effects[s.fx] || 'FX')} #${s.fx}${isParticleFx(s.fx) ? PS_ICON_HTML : ''}`;
     const pObj = palettes.find(p => p.id === s.pal);
     document.getElementById('active-pal-lbl').textContent = `${pObj ? pObj.name : 'Pal'} #${s.pal}`;
     updateWheelDot();
@@ -2691,8 +2705,8 @@ function renderPalList() {
   const cur = getActiveSeg()?.pal ?? 0;
   document.getElementById('pal-list').innerHTML = palettes
     .filter(p => p.name.toLowerCase().includes(q) || String(p.id).includes(q))
-    .map(p => `<div class="list-item pal-item ${p.id===cur?'sel':''}" onclick="selectPalette(${p.id})">
-      <div class="pal-item-top"><span>${p.name}</span><span class="list-id">#${p.id}</span></div>
+    .map(p => `<div class="list-item pal-item ${p.id===cur?'sel':''}" onclick="selectPalette(${Number(p.id)})">
+      <div class="pal-item-top"><span>${escHtml(p.name)}</span><span class="list-id">#${Number(p.id)}</span></div>
       <span class="pal-bar" style="background:${palGradient(p.stops)}"></span>
     </div>`).join('') || '<div class="list-item muted">No matching palettes.</div>';
 }
@@ -2710,7 +2724,8 @@ async function saveCustomPalette() {
       [255, hexToRgb(document.getElementById('cpal-c2').value)]
     ]
   };
-  await fetch('/api/palettes/custom', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(pal) });
+  const savedCustom = await fetch('/api/palettes/custom', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(pal) }).then(r=>r.json());
+  if (Array.isArray(savedCustom)) cfg.custom_palettes = savedCustom;
   palettes = await fetch('/api/palettes/full').then(r=>r.json());
   document.getElementById('pal-count').textContent = palettes.length;
   showToast(`Saved Palette #${pal.id}: ${pal.name}`);
@@ -2738,8 +2753,13 @@ function setAllSegmentsOn(on) {
   showToast(on ? 'All segments unmuted' : 'All segments muted');
 }
 function addSegment() {
-  const base = JSON.parse(JSON.stringify(cfg.segments[0]));
-  base.id = cfg.segments.length; base.blend = 'Add'; base.name = `Segment ${base.id}`;
+  if (!Array.isArray(cfg.segments)) cfg.segments = [];
+  const base = cfg.segments.length
+    ? JSON.parse(JSON.stringify(cfg.segments[0]))
+    : { id: 0, name: 'Segment 0', start: 0, len: Math.max(1, totalConfiguredLeds() || 50), offset: 0, grouping: 1, spacing: 0, reverse: false, mirror: false, on: true, bri: 127, col: [[255,107,26],[0,0,0]], fx: 0, sx: 128, ix: 128, pal: 0, blend: 'Replace', locked: false };
+  base.id = cfg.segments.length;
+  if (cfg.segments.length > 0) base.blend = 'Add';
+  base.name = `Segment ${base.id}`;
   cfg.segments.push(base); pushState();
   showToast(`Added ${base.name}`);
 }
@@ -2774,7 +2794,7 @@ function renderSegments() {
     const curVal = (s.start===0 && s.len===tot) ? 'all' : (cRanges.find(r => r.start===s.start && r.len===s.len) ? `${s.start}:${s.len}` : '');
     const opts = `<option value="" ${curVal===''?'selected':''}>Custom (${s.start}–${s.start+s.len-1})</option>`
       + `<option value="all" ${curVal==='all'?'selected':''}>All LEDs (0–${tot-1})</option>`
-      + cRanges.map(r => `<option value="${r.start}:${r.len}" ${curVal===`${r.start}:${r.len}`?'selected':''}>${r.name} (${r.start}–${r.start+r.len-1})</option>`).join('')
+      + cRanges.map(r => `<option value="${r.start}:${r.len}" ${curVal===`${r.start}:${r.len}`?'selected':''}>${escHtml(r.name)} (${r.start}–${r.start+r.len-1})</option>`).join('')
       + pinJumpOpts;
     const isSel = idx === activeSegIdx;
     const startGpio = ledIndexToGpioLabel(s.start);
@@ -2798,7 +2818,7 @@ function renderSegments() {
         <label>Offset<input class="inp mono" type="number" value="${s.offset}" onchange="cfg.segments[${idx}].offset=+this.value;pushState()"></label>
         <label>Grouping<input class="inp mono" type="number" min="1" value="${s.grouping}" onchange="cfg.segments[${idx}].grouping=+this.value;pushState()"></label>
         <label>Spacing<input class="inp mono" type="number" min="0" value="${s.spacing}" onchange="cfg.segments[${idx}].spacing=+this.value;pushState()"></label>
-        <label>Effect #<input class="inp mono" type="number" min="0" max="254" value="${s.fx}" onchange="cfg.segments[${idx}].fx=+this.value;pushState()"></label>
+        <label>Effect #<input class="inp mono" type="number" min="0" max="343" value="${s.fx}" onchange="cfg.segments[${idx}].fx=+this.value;pushState()"></label>
         <label>Palette #<input class="inp mono" type="number" min="0" max="875" value="${s.pal}" onchange="cfg.segments[${idx}].pal=+this.value;pushState()"></label>
         <label>Speed<input class="inp mono" type="number" min="0" max="255" value="${s.sx}" onchange="cfg.segments[${idx}].sx=+this.value;pushState()"></label>
         <label>Intensity<input class="inp mono" type="number" min="0" max="255" value="${s.ix}" onchange="cfg.segments[${idx}].ix=+this.value;pushState()"></label>
@@ -2860,14 +2880,14 @@ async function loadDailySchedule() {
     if (onRule) {
       document.getElementById('sch-en').checked = Boolean(onRule.enabled);
       document.getElementById('sch-on-trig').value = onRule.trigger || 'Sunset';
-      document.getElementById('sch-on-time').value = `${String(onRule.hour||18).padStart(2,'0')}:${String(onRule.minute||30).padStart(2,'0')}`;
-      document.getElementById('sch-on-off').value = onRule.offset_mins || 0;
-      if (pSel) pSel.value = String(onRule.preset_id || 255);
+      document.getElementById('sch-on-time').value = `${String(onRule.hour ?? 18).padStart(2,'0')}:${String(onRule.minute ?? 30).padStart(2,'0')}`;
+      document.getElementById('sch-on-off').value = onRule.offset_mins ?? 0;
+      if (pSel) pSel.value = String(onRule.preset_id ?? 255);
     }
     if (offRule) {
       document.getElementById('sch-off-trig').value = offRule.trigger || 'Clock';
-      document.getElementById('sch-off-time').value = `${String(offRule.hour||6).padStart(2,'0')}:${String(offRule.minute||0).padStart(2,'0')}`;
-      document.getElementById('sch-off-off').value = offRule.offset_mins || 0;
+      document.getElementById('sch-off-time').value = `${String(offRule.hour ?? 6).padStart(2,'0')}:${String(offRule.minute ?? 0).padStart(2,'0')}`;
+      document.getElementById('sch-off-off').value = offRule.offset_mins ?? 0;
     }
     syncScheduleInputs();
   } catch (_) {}
@@ -2876,22 +2896,30 @@ async function saveDailySchedule() {
   const en = document.getElementById('sch-en').checked;
   const onTrig = document.getElementById('sch-on-trig').value;
   const [onH, onM] = (document.getElementById('sch-on-time').value || '18:30').split(':').map(Number);
-  const onOff = Math.round(+document.getElementById('sch-on-off').value || 0);
-  const onPreset = +document.getElementById('sch-on-preset').value || 255;
+  const onOff = Math.round(Number(document.getElementById('sch-on-off').value) || 0);
+  const onPreset = Number(document.getElementById('sch-on-preset').value) || 255;
   const offTrig = document.getElementById('sch-off-trig').value;
   const [offH, offM] = (document.getElementById('sch-off-time').value || '06:00').split(':').map(Number);
-  const offOff = Math.round(+document.getElementById('sch-off-off').value || 0);
+  const offOff = Math.round(Number(document.getElementById('sch-off-off').value) || 0);
+  const latRaw = document.getElementById('sch-lat').value;
+  const lonRaw = document.getElementById('sch-lon').value;
+  const tzRaw = document.getElementById('sch-tz').value;
+  const lat = (latRaw !== '' && Number.isFinite(+latRaw)) ? +latRaw : 0;
+  const lon = (lonRaw !== '' && Number.isFinite(+lonRaw)) ? +lonRaw : 0;
+  const tz = (tzRaw !== '' && Number.isFinite(+tzRaw)) ? Math.round(+tzRaw) : 0;
+  const autoDaily = Boolean(document.getElementById('sch-auto-daily')?.checked);
   const payload = {
-    latitude: +document.getElementById('sch-lat').value || 28.61,
-    longitude: +document.getElementById('sch-lon').value || 77.21,
-    tz_offset_mins: Math.round(+document.getElementById('sch-tz').value || 330),
-    solar_auto_daily: Boolean(document.getElementById('sch-auto-daily')?.checked),
+    latitude: lat,
+    longitude: lon,
+    tz_offset_mins: tz,
+    solar_auto_daily: autoDaily,
     schedules: [
-      { enabled: en, hour: onH||0, minute: onM||0, preset_id: onPreset, days_mask: 0x7F, trigger: onTrig, offset_mins: onOff },
-      { enabled: en, hour: offH||0, minute: offM||0, preset_id: 0, days_mask: 0x7F, trigger: offTrig, offset_mins: offOff }
+      { enabled: en, hour: Number.isFinite(onH) ? onH : 0, minute: Number.isFinite(onM) ? onM : 0, preset_id: onPreset, days_mask: 0x7F, trigger: onTrig, offset_mins: onOff },
+      { enabled: en, hour: Number.isFinite(offH) ? offH : 0, minute: Number.isFinite(offM) ? offM : 0, preset_id: 0, days_mask: 0x7F, trigger: offTrig, offset_mins: offOff }
     ]
   };
   const r = await fetch('/api/schedules', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) }).then(x=>x.json());
+  cfg.latitude = lat; cfg.longitude = lon; cfg.tz_offset_mins = tz; cfg.solar_auto_daily = autoDaily;
   const pill = document.getElementById('sch-solar-pill');
   if (pill && r.sunrise && r.sunset) pill.textContent = `Sunset ${r.sunset} · Sunrise ${r.sunrise}`;
   showToast(en ? `Schedule saved — ON ${onTrig === 'Clock' ? payload.schedules[0].hour+':'+String(payload.schedules[0].minute).padStart(2,'0') : onTrig}, OFF ${offTrig === 'Clock' ? payload.schedules[1].hour+':'+String(payload.schedules[1].minute).padStart(2,'0') : offTrig}` : 'Daily schedule disabled');
@@ -2973,7 +3001,7 @@ function getSelectedPlTargetSeg() {
 function renderPlTargetSelect() {
   const sel = document.getElementById('pl-target-seg'); if (!sel) return;
   const prev = sel.value, segs = cfg.segments || [];
-  sel.innerHTML = `<option value="">All Segments (Global)</option>` + segs.map((s, i) => `<option value="${i}">${s.name ? `#${i} ${s.name}` : `Segment #${i}`}</option>`).join('');
+  sel.innerHTML = `<option value="">All Segments (Global)</option>` + segs.map((s, i) => `<option value="${i}">${escHtml(s.name ? `#${i} ${s.name}` : `Segment #${i}`)}</option>`).join('');
   if (prev !== '') sel.value = prev;
 }
 async function loadPlaylists() {
@@ -3046,6 +3074,7 @@ async function startSleepTimer(mins) {
   const nl = { on: true, dur_mins: dur, target_bri: 0, fade, started_epoch_ms: Date.now() };
   await fetch('/api/nightlight', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(nl) });
   cfg.nightlight = nl;
+  cfg.on = true;
   const nlDurEl = document.getElementById('nl-dur'); if (nlDurEl) nlDurEl.value = dur;
   const nlBriEl = document.getElementById('nl-bri'); if (nlBriEl) nlBriEl.value = 0;
   syncUI(); updateSleepCountdown();
@@ -3088,7 +3117,7 @@ async function toggleNightlight() { await startNightlight(!(cfg.nightlight?.on))
 async function startNightlight(on = true) {
   const nl = { on, dur_mins: +document.getElementById('nl-dur').value, target_bri: +document.getElementById('nl-bri').value, fade: true, started_epoch_ms: on ? Date.now() : 0 };
   await fetch('/api/nightlight', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(nl) });
-  cfg.nightlight = nl; syncUI(); updateSleepCountdown();
+  cfg.nightlight = nl; if (on) cfg.on = true; syncUI(); updateSleepCountdown();
   showToast(on ? `Sleep timer started (${nl.dur_mins}m)` : 'Sleep timer cancelled');
 }
 async function sendAudioBeat() {
@@ -3113,7 +3142,10 @@ function renderPfGrid() {
     const el2 = document.elementFromPoint(e.clientX, e.clientY);
     const cell = el2 && el2.closest('.pf-cell'); if (cell) paintCell(+cell.dataset.i);
   };
-  window.addEventListener('pointerup', () => { pfDrawing = false; });
+  if (!window._pfPointerUpBound) {
+    window._pfPointerUpBound = true;
+    window.addEventListener('pointerup', () => { pfDrawing = false; });
+  }
 }
 function paintCell(idx) {
   const hex = document.getElementById('pf-brush').value;
@@ -3123,18 +3155,23 @@ function paintCell(idx) {
 }
 function clearPfFrame() { media.gif.frames[pfFrame] = Array(64).fill([0,0,0]); renderPfGrid(); }
 async function saveTextAndPlay() {
+  if (!cfg.segments?.length) { showToast('Add a segment first'); return; }
   media.text = document.getElementById('txt-val').value;
   await fetch('/api/media', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(media) });
   cfg.segments[0].fx = 200; pushState(); showToast('Running Banner Text (FX 200)');
 }
 async function saveGifAndPlay() {
+  if (!cfg.segments?.length) { showToast('Add a segment first'); return; }
   await fetch('/api/media', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(media) });
   cfg.segments[0].fx = 201; pushState(); showToast('Running Matrix Animation (FX 201)');
 }
 async function uploadGifFile(file) {
   if (!file) return;
+  if (!cfg.segments?.length) { showToast('Add a segment first'); return; }
   const buf = await file.arrayBuffer();
-  media = await fetch('/api/gif', { method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:buf }).then(r=>r.json());
+  const resp = await fetch('/api/gif', { method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:buf });
+  if (!resp.ok) { showToast(`GIF upload failed (HTTP ${resp.status})`); return; }
+  media = await resp.json();
   cfg.segments[0].fx = 201; pushState(); showToast(`Uploaded GIF: ${file.name}`);
 }
 
@@ -3339,8 +3376,8 @@ function renderPicoOutputs() {
           const src = d.source === 'beacon' ? ' · BEACON' : '';
           const addBtn = d.configured
             ? `<span class="dim">(in fleet)</span>`
-            : `<button class="btn btn-sm btn-ok" onclick="addDiscoveredPico('${d.ip}', ${d.node_id}, ${d.pins||0}, ${d.leds_per_pin||0})">+ Add</button>`;
-          return `<span class="pico-badge ${cls}" style="padding:0.25rem 0.55rem">${d.online?'●':'○'} Pico #${d.node_id} · ${d.ip} · ${d.mac}${src} · ${lbl} ${addBtn}</span>`;
+            : `<button class="btn btn-sm btn-ok" onclick="addDiscoveredPico(${escHtml(JSON.stringify(d.ip))}, ${Number(d.node_id)}, ${Number(d.pins||0)}, ${Number(d.leds_per_pin||0)})">+ Add</button>`;
+          return `<span class="pico-badge ${cls}" style="padding:0.25rem 0.55rem">${d.online?'●':'○'} Pico #${Number(d.node_id)} · ${escHtml(d.ip)} · ${escHtml(d.mac)}${src} · ${lbl} ${addBtn}</span>`;
         }).join('') + `</div>`;
     }
   }
@@ -3553,8 +3590,14 @@ async function saveAndExpandAllPins(indices) {
           o.leds_per_pin = res.max_leds_per_pin;
           o.pin_lengths = res.pin_lengths;
           o.led_count = res.led_count;
+        } else {
+          showToast(res.error || `Failed to expand pins on Pico ${idx + 1}`);
+          return false;
         }
-      } catch (_) {}
+      } catch (e) {
+        showToast(`Failed to expand pins on Pico ${idx + 1}: ${e.message || e}`);
+        return false;
+      }
     }
   }
   return true;
@@ -3645,7 +3688,8 @@ async function toggleTestBlinkAll(explicitIdx) {
   if (!ok) return;
   const o = outs[targetIdx];
   const picoLeds = +o?.led_count || 0;
-  await postTestOverride({ mode: 'solid_all', pico_idx: targetIdx, col: [255, 255, 0] });
+  const ovRes = await postTestOverride({ mode: 'solid_all', pico_idx: targetIdx, col: [255, 255, 0] });
+  if (!ovRes) { await restoreSavedTestPins(); return; }
   testSolidActive = true;
   testSolidPicoIdx = targetIdx;
   picoBlinkIdx = null;
@@ -3676,7 +3720,8 @@ async function togglePicoBlink(idx) {
   let start = 0;
   for (let k = 0; k < idx; k++) start += (+outs[k]?.led_count || 0);
   const len = +outs[idx]?.led_count || 0;
-  await postTestOverride({ mode: 'pico_blink', pico_idx: idx, col: [255, 255, 0] });
+  const ovRes = await postTestOverride({ mode: 'pico_blink', pico_idx: idx, col: [255, 255, 0] });
+  if (!ovRes) { await restoreSavedTestPins(); return; }
   testSolidActive = false;
   testSolidPicoIdx = null;
   picoBlinkIdx = idx;
@@ -3696,7 +3741,9 @@ async function applyPicoRuntimeCfg(idx) {
       body: JSON.stringify({ pins, leds_per_pin })
     }).then(r => r.json());
     if (res.ok) {
-      o.pins = res.pins; o.leds_per_pin = res.leds_per_pin; o.led_count = res.led_count;
+      o.pins = res.pins; o.leds_per_pin = res.leds_per_pin; o.pin_lengths = []; o.led_count = res.led_count;
+      if (res.target_fps) cfg.target_fps = res.target_fps;
+      if (res.auto_fps !== undefined) cfg.auto_fps = res.auto_fps;
       syncUI();
       showToast(`Applied LIVE to ${o.name || ('Pico '+(idx+1))}: ${res.pins} pins × ${res.leds_per_pin} = ${res.led_count} LEDs`);
     } else {
@@ -3755,15 +3802,15 @@ async function loadBackups() {
     box.innerHTML = list.map(b => {
       const dt = b.created_epoch_ms ? new Date(b.created_epoch_ms).toLocaleString() : '';
       return `<div class="list-item" style="flex-wrap:wrap;gap:0.45rem">
-        <span><strong>${b.name}</strong> <span class="dim mono" style="font-size:0.72rem">${dt} · ${b.segments} seg · ${b.leds} LEDs · ${b.mapped} mapped</span></span>
+        <span><strong>${escHtml(b.name)}</strong> <span class="dim mono" style="font-size:0.72rem">${escHtml(dt)} · ${Number(b.segments)} seg · ${Number(b.leds)} LEDs · ${Number(b.mapped)} mapped</span></span>
         <span class="row" style="gap:0.3rem;margin-left:auto">
-          <button class="btn btn-sm btn-ok" onclick="restoreServerBackup('${b.id}','${String(b.name).replace(/'/g,'')}')">Restore</button>
-          <button class="btn btn-sm btn-bad" onclick="deleteServerBackup('${b.id}')">Delete</button>
+          <button class="btn btn-sm btn-ok" onclick="restoreServerBackup(${escHtml(JSON.stringify(b.id))},${escHtml(JSON.stringify(b.name))})">Restore</button>
+          <button class="btn btn-sm btn-bad" onclick="deleteServerBackup(${escHtml(JSON.stringify(b.id))})">Delete</button>
         </span>
       </div>`;
     }).join('');
   } catch (e) {
-    box.innerHTML = `<div class="list-item muted">Could not load backups: ${e.message || e}</div>`;
+    box.innerHTML = `<div class="list-item muted">Could not load backups: ${escHtml(e.message || e)}</div>`;
   }
 }
 async function createServerBackup() {
@@ -4429,7 +4476,7 @@ function renderMergeList() {
         <button class="btn btn-sm btn-bad" onclick="removeMergePin(${i})">×</button>`}
       </span>
     </div>`
-  ).join('') || `<div class="list-item muted">No pins in <strong>${chains[activeChainIdx].name}</strong> yet.</div>`;
+  ).join('') || `<div class="list-item muted">No pins in <strong>${escHtml(chains[activeChainIdx].name)}</strong> yet.</div>`;
 }
 function ensureGroupDef(name) {
   const n = (name || '').trim();
@@ -4533,9 +4580,21 @@ async function applyMergedMap() {
   }
 }
 async function clearMergedMap() {
-  chains = [{ name: 'Chain 1', mode: 'series', shift: 0, locked: false, pins: [] }];
+  const resp = await fetch('/api/chains', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ chains: [], chain_groups: [] }) });
+  const res = await resp.json().catch(() => ({}));
+  if (!resp.ok || !res.ok) {
+    showToast(res.error || `Cannot reset chains (HTTP ${resp.status})`);
+    return;
+  }
+  chains = [{ name: 'Chain 1', group: '', mode: 'series', shift: 0, locked: false, pins: [] }];
+  chainGroups = [];
+  activeChainGroup = '__all__';
   activeChainIdx = 0;
   mergePins = chains[0].pins;
+  cfg.chains = [];
+  cfg.chain_groups = [];
+  if (res.target_fps) cfg.target_fps = res.target_fps;
+  if (res.auto_fps !== undefined) cfg.auto_fps = res.auto_fps;
   saveChainsLocal();
   renderMergeList();
   const map = JSON.parse(document.getElementById('map-json').value || '{}');
@@ -4543,8 +4602,8 @@ async function clearMergedMap() {
   map.clones = [];
   document.getElementById('map-json').value = JSON.stringify(map, null, 2);
   updateLedmapBanner(map);
-  await fetch('/api/chains', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ chains: [] }) });
   await fetch('/api/ledmap', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(map) });
+  syncUI();
   document.getElementById('merge-status').textContent = 'Reset to 1:1';
   showToast('Virtual strips reset to 1:1');
 }
@@ -4706,7 +4765,11 @@ async function lightFinderCh(ch) {
     } catch (_) {}
   }
 
-  await postTestOverride({ mode: 'pin', pico_idx: boardIdx, pin_idx: pinInBoard, len: userLen, col });
+  const ovRes = await postTestOverride({ mode: 'pin', pico_idx: boardIdx, pin_idx: pinInBoard, len: userLen, col });
+  if (!ovRes) {
+    b.textContent = 'Pin probe blocked (locked or offline).';
+    return;
+  }
   testSolidActive = false;
   picoBlinkIdx = null;
   syncTestButtons();
@@ -4790,6 +4853,7 @@ async function stopPinFinder() {
   }
   if (finderSavedPinCfg) {
     const outs = cfg.outputs || [];
+    let allRestored = true;
     for (let i = 0; i < Math.min(outs.length, finderSavedPinCfg.length); i++) {
       const sv = finderSavedPinCfg[i];
       try {
@@ -4799,17 +4863,23 @@ async function stopPinFinder() {
             body: JSON.stringify({ lengths: sv.pin_lengths })
           }).then(r => r.json());
           if (res.ok) { outs[i].pins = res.pins; outs[i].leds_per_pin = res.max_leds_per_pin; outs[i].pin_lengths = res.pin_lengths; outs[i].led_count = res.led_count; }
+          else allRestored = false;
         } else {
           const res = await fetch(`/api/picos/${i}/config`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ pins: sv.pins, leds_per_pin: sv.leds_per_pin })
           }).then(r => r.json());
           if (res.ok) { outs[i].pins = res.pins; outs[i].leds_per_pin = res.leds_per_pin; outs[i].pin_lengths = []; outs[i].led_count = res.led_count; }
+          else allRestored = false;
         }
-      } catch (_) {}
+      } catch (_) { allRestored = false; }
     }
-    finderSavedPinCfg = null;
-    try { localStorage.removeItem('hfrl_saved_finder_pins'); } catch (_) {}
+    if (allRestored) {
+      finderSavedPinCfg = null;
+      try { localStorage.removeItem('hfrl_saved_finder_pins'); } catch (_) {}
+    } else {
+      showToast('Some Pico pins failed to restore — recovery copy kept');
+    }
     syncUI(); renderPinNamesGrid();
   }
   const b = document.getElementById('find-status'); b.classList.remove('lit'); b.textContent = 'Finder stopped — pins & show restored.';
@@ -4898,7 +4968,7 @@ function runCmd(idx) { const it = window._cmdList?.[idx]; if (it) { it.run(); cl
 
 /* ── WEBSOCKET WITH AUTO-RECONNECT ── */
 /* ── POWER ESTIMATOR & ABL LIMITER ── */
-let pwrVolts = Number(localStorage.getItem('hfrl_pwr_volts') || '5');
+let pwrVolts = Number(safeLsGet('hfrl_pwr_volts', '5'));
 if (![5, 12, 24].includes(pwrVolts)) pwrVolts = 5;
 let lastPowerData = { ma: 0, raw_ma: 0, limit_ma: 0, abl_active: false, abl_scale_pct: 100, outputs: [] };
 
@@ -5032,7 +5102,7 @@ function clearAllAblLimits() {
 
 /* ── LOW BANDWIDTH MODE (AUTO-DETECT TAILSCALE / OUTSIDE LAN) ── */
 let liveWs = null;
-let lowBwPref = localStorage.getItem('hfrl_low_bw_mode') || 'auto'; // 'auto' | 'on' | 'off'
+let lowBwPref = safeLsGet('hfrl_low_bw_mode', 'auto'); // 'auto' | 'on' | 'off'
 
 function isTailscaleOrRemoteHost(host) {
   const h = (host || location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
@@ -5167,11 +5237,21 @@ function connectWs() {
       if (viewMode === 0) drawPerSegmentFrame(rgb);
       else if (shaderMode < 2 && gl && glProg) {
         const w = viewMode === 3 ? 110 : 50, h = viewMode === 3 ? 20 : 44;
+        const needed = w * h * 3;
+        let texBuf;
+        if (rgb.length >= needed) {
+          texBuf = rgb.subarray(0, needed);
+        } else {
+          if (!window._glPadBuf || window._glPadBuf.length !== needed) window._glPadBuf = new Uint8Array(needed);
+          window._glPadBuf.fill(0);
+          window._glPadBuf.set(rgb);
+          texBuf = window._glPadBuf;
+        }
         gl.viewport(0, 0, cv.width, cv.height);
         gl.useProgram(glProg);
         gl.bindTexture(gl.TEXTURE_2D, glTex);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, rgb.subarray(0, w * h * 3));
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, texBuf);
         gl.uniform2f(uGridLoc, w, h); gl.uniform1f(uModeLoc, shaderMode); gl.uniform1f(uSerpLoc, viewMode === 2 ? 1.0 : 0.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       } else {

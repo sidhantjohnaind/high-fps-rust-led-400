@@ -263,7 +263,8 @@ pub fn hsv2rgb_spectrum(h: u16, s: u8, v: u8) -> u32 {
         return rgb32(v, v, v);
     }
     let region = ((h as u32) * 6) >> 16;
-    let remainder = (h as u32).wrapping_sub(region * 10923).wrapping_mul(6);
+    let region_start = (region * 65536 + 5) / 6;
+    let remainder = ((h as u32).saturating_sub(region_start)).wrapping_mul(6).min(65535);
     let vu = v as u32;
     let su = s as u32;
     let p = ((vu * (255 - su)) >> 8) as u8;

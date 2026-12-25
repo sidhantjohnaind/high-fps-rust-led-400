@@ -837,8 +837,14 @@ fn mode_larson_scanner(ctx: &mut SegFxCtx, force_dual: bool) {
 
     ctx.fade_out(255 - ctx.intensity);
     let delay = (ctx.c1 as u32) * 25;
-    let remaining = ctx.state.step.wrapping_sub(ctx.now_ms);
-    if remaining < delay {
+    let _ = ctx.state.allocate_data(4);
+    let wait_until = if ctx.state.data.len() >= 4 {
+        rd_u32(&ctx.state.data, 0)
+    } else {
+        0
+    };
+    let remaining = wait_until.wrapping_sub(ctx.now_ms);
+    if wait_until != 0 && remaining < delay {
         return;
     }
 
@@ -857,10 +863,14 @@ fn mode_larson_scanner(ctx: &mut SegFxCtx, force_dual: bool) {
     if index > len as u32 {
         ctx.state.aux0 = if ctx.state.aux0 == 0 { 1 } else { 0 };
         ctx.state.aux1 = 0;
-        if ctx.state.aux0 != 0 || ctx.o2 {
-            ctx.state.step = ctx.now_ms.wrapping_add(delay);
-        } else {
-            ctx.state.step = 0;
+        ctx.state.step = 0;
+        if ctx.state.data.len() >= 4 {
+            let until = if ctx.state.aux0 != 0 || ctx.o2 {
+                ctx.now_ms.wrapping_add(delay)
+            } else {
+                0
+            };
+            wr_u32(&mut ctx.state.data, 0, until);
         }
     } else {
         let wrap = ctx.palette_solid_wrap();
@@ -1113,7 +1123,7 @@ fn mode_rolling_balls(ctx: &mut SegFxCtx) {
                 let dv = vel_j - vel_i;
                 if dv != 0.0 {
                     let cur_last_i = rd_u32(&ctx.state.data, bi);
-                    let dlast = last_j.wrapping_sub(cur_last_i) as f32;
+                    let dlast = last_j.wrapping_sub(cur_last_i) as i32 as f32;
                     let tcollided = (cfac * (height_i - height_j) + vel_i * dlast) / dv;
                     let elapsed_j = now.wrapping_sub(last_j) as f32;
                     if tcollided > 2.0 && tcollided < elapsed_j {
@@ -1544,7 +1554,11 @@ fn mode_icu(ctx: &mut SegFxCtx) {
     let eye_gap = len / space;
     let max_dest = len.saturating_sub(eye_gap).max(1);
     let mut state = ctx.state.step >> 16;
-    let mut next_update = (ctx.state.step & 0xFFFF) as u16;
+    let mut next_update = if ctx.state.call == 0 {
+        now16
+    } else {
+        (ctx.state.step & 0xFFFF) as u16
+    };
 
     let pindex = map_i64(dest as i64, 0, max_dest as i64, 0, 255).clamp(0, 255) as u16;
     let col = ctx.color_from_palette_default(pindex, false, false, 0);
@@ -2022,10 +2036,12 @@ fn mode_halloween_eyes(ctx: &mut SegFxCtx) {
             row_y = ctx.state.hw_random16_lim((ctx.height.saturating_sub(1)) as u16);
         }
         duration = 128 + ctx.state.hw_random16_lim((ix * 64).min(u16::MAX as u32) as u16) as u32;
+        start_time = ctx.now_ms;
         state = EYE_ON;
     }
 
     if state == EYE_ON {
+        let elapsed_time = ctx.now_ms.wrapping_sub(start_time).min(u16::MAX as u32);
         let start_2nd = start_pos as usize + eye_width + eye_space;
         duration = duration.min(128 + ix * 64).max(1);
         let fade_in = (elapsed_time.saturating_mul(256 * 8)) / duration;
@@ -2269,12 +2285,18 @@ fn mode_starburst(ctx: &mut SegFxCtx) {
         }
 
         let mut fade = 0.0f32;
+        if birth == 0 {
+            continue;
+        }
         let age = it.wrapping_sub(birth) as f32;
         let c = if age < PARTICLE_IGNITION {
             color_blend(WHITE, star_col, (254.5 * (age / PARTICLE_IGNITION)) as u8)
         } else if age > PARTICLE_IGNITION + PARTICLE_FADE_TIME {
             fade = 1.0;
             wr_u32(&mut ctx.state.data, base + 4, 0);
+            for i in 0..STARBURST_MAX_FRAG {
+                wr_f32(&mut ctx.state.data, base + 20 + i * 4, -1.0);
+            }
             bg
         } else {
             fade = (age - PARTICLE_IGNITION) / PARTICLE_FADE_TIME;
@@ -2338,7 +2360,7 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
     let max_sparks = (max_data / SPARK_BYTES).max(2);
     let num_sparks = (5 + ((rows * cols) >> 1)).min(max_sparks).max(2);
     let data_size = SPARK_BYTES * num_sparks;
-    if !ctx.state.allocate_data(data_size + 4) {
+    if !ctx.state.allocate_data(data_size + 6) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
@@ -2421,11 +2443,13 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
     } else if ctx.state.aux0 < 4 {
         let f_pos = rd_f32(&ctx.state.data, 0);
         let f_pos_x = rd_f32(&ctx.state.data, 4);
-        let n_sparks = ((f_pos.max(0.0) as usize) + ctx.state.hw_random8_lim(4) as usize)
-            .max(4)
-            .min(num_sparks);
+        let mut n_sparks = rd_u16(&ctx.state.data, data_size + 4) as usize;
 
         if ctx.state.aux0 == 2 {
+            n_sparks = ((f_pos.max(0.0) as usize) + ctx.state.hw_random8_lim(4) as usize)
+                .max(4)
+                .min(num_sparks);
+            wr_u16(&mut ctx.state.data, data_size + 4, n_sparks as u16);
             for i in 1..n_sparks {
                 let b = i * SPARK_BYTES;
                 let mut vel = (ctx.state.hw_random16_lim(20001) as f32 / 10000.0) - 0.9;
@@ -2439,7 +2463,7 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
                 };
                 let col_idx = ctx.state.hw_random8();
                 vel *= f_pos / rows as f32;
-                vel_x *= if is_matrix { f_pos_x / cols as f32 } else { 0.0 };
+                vel_x *= if is_matrix { f_pos / rows as f32 } else { 0.0 };
                 vel *= -gravity * 50.0;
 
                 let d = &mut ctx.state.data;
@@ -2453,6 +2477,7 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
             wr_f32(&mut ctx.state.data, data_size, gravity * 0.5);
             ctx.state.aux0 = 3;
         }
+        let n_sparks = n_sparks.min(num_sparks);
 
         let sp1_col = rd_u16(&ctx.state.data, SPARK_BYTES + 16);
         let mut dying_gravity = rd_f32(&ctx.state.data, data_size);
@@ -2462,16 +2487,13 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
                 let mut pos = rd_f32(&ctx.state.data, b);
                 let mut pos_x = rd_f32(&ctx.state.data, b + 4);
                 let mut vel = rd_f32(&ctx.state.data, b + 8);
-                let mut vel_x = rd_f32(&ctx.state.data, b + 12);
+                let vel_x = rd_f32(&ctx.state.data, b + 12);
                 let mut col = rd_u16(&ctx.state.data, b + 16);
                 let col_index = ctx.state.data[b + 18];
 
                 pos += vel;
                 pos_x += vel_x;
                 vel += dying_gravity;
-                if is_matrix {
-                    vel_x += dying_gravity;
-                }
                 if col > 3 {
                     col -= 4;
                 }
@@ -3631,19 +3653,24 @@ fn mode_slow_transition(ctx: &mut SegFxCtx) {
     }
 
     if ctx.state.aux0 < expected_steps {
+        let prev_step = ctx.state.aux0;
         ctx.state.aux0 = expected_steps;
         let d = &mut ctx.state.data;
         let blend_amount: u8;
         if ctx.o2 {
-            let i = (expected_steps % 16) as usize;
-            blend_amount = (expected_steps / 16).min(255) as u8;
-            let o = i * 3;
-            let sc = rgb32(d[o], d[o + 1], d[o + 2]);
-            let ec = rgb32(d[96 + o], d[96 + o + 1], d[96 + o + 2]);
-            let bc = color_blend(sc, ec, blend_amount);
-            d[48 + o] = r_of(bc);
-            d[48 + o + 1] = g_of(bc);
-            d[48 + o + 2] = b_of(bc);
+            let mut last_blend = (prev_step / 16).min(255) as u8;
+            for step in (prev_step + 1)..=expected_steps {
+                let i = (step % 16) as usize;
+                last_blend = (step / 16).min(255) as u8;
+                let o = i * 3;
+                let sc = rgb32(d[o], d[o + 1], d[o + 2]);
+                let ec = rgb32(d[96 + o], d[96 + o + 1], d[96 + o + 2]);
+                let bc = color_blend(sc, ec, last_blend);
+                d[48 + o] = r_of(bc);
+                d[48 + o + 1] = g_of(bc);
+                d[48 + o + 2] = b_of(bc);
+            }
+            blend_amount = last_blend;
         } else {
             blend_amount = expected_steps.min(255) as u8;
             for i in 0..16 {
