@@ -59,5 +59,10 @@ static inline size_t active_bitplanes(void) {
 
 // Transposes packed RGB pixels into `active_max_leds_per_ch() * 24` 32-bit GPIO bit-plane words.
 void transpose_bitplanes_rgb(const uint8_t *rgb, uint32_t *dst_planes, uint8_t num_ch, uint16_t leds_per_ch);
+// Same using a caller-owned snapshot so `bp_count` and pin lengths cannot diverge across Core 0 updates.
+void transpose_bitplanes_rgb_snap(const uint8_t *rgb, uint32_t *dst_planes,
+                                  uint8_t num_ch, uint16_t leds_per_ch,
+                                  uint8_t use_pin_lengths, const uint16_t pin_lengths[MAX_LED_CHANNELS],
+                                  uint16_t max_l);
 
 #endif

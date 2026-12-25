@@ -118,8 +118,8 @@ impl BlendMode {
                 BlendMode::Min => d.min(s),
                 BlendMode::Alpha => (s * a + d * inv_a) / 255,
             };
-            out[i] = if self == BlendMode::Replace || self == BlendMode::Alpha {
-                ((mixed * a + d * inv_a) / 255) as u8
+            out[i] = if self == BlendMode::Alpha {
+                mixed as u8
             } else {
                 ((mixed * a + d * inv_a) / 255) as u8
             };
@@ -363,6 +363,8 @@ mod tests {
         assert_eq!(BlendMode::Add.blend([200, 100, 50], [100, 100, 50], 255), [255, 200, 100]);
         assert_eq!(BlendMode::Multiply.blend([255, 128, 0], [128, 255, 255], 255), [128, 128, 0]);
         assert_eq!(BlendMode::Replace.blend([10, 20, 30], [100, 150, 200], 255), [100, 150, 200]);
+        // Alpha must blend once (linear), not twice (quadratic)
+        assert_eq!(BlendMode::Alpha.blend([0, 0, 0], [200, 100, 50], 127), [99, 49, 24]);
     }
 
     #[test]

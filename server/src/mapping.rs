@@ -62,6 +62,9 @@ pub struct LedMap {
     /// onto additional physical LEDs in the same frame (used by Parallel chains).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clones: Vec<Vec<usize>>,
+    /// Optional per-channel LED counts used by null-pixel skipping when pins differ from 50 LEDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_lengths: Vec<usize>,
     /// Reverse entire strip if true
     pub reverse: bool,
     pub matrix_2d: Matrix2DConfig,
@@ -83,8 +86,24 @@ impl LedMap {
             return if base < total_physical { Some(base) } else { None };
         }
 
-        let ch = base / LEDS_PER_CHANNEL;
-        let in_ch = base % LEDS_PER_CHANNEL;
+        let (ch, ch_start, in_ch, ch_len) = if !self.channel_lengths.is_empty() {
+            let mut cursor = 0usize;
+            let mut found = None;
+            for (ci, &cl) in self.channel_lengths.iter().enumerate() {
+                if base < cursor + cl {
+                    found = Some((ci, cursor, base - cursor, cl));
+                    break;
+                }
+                cursor += cl;
+            }
+            match found {
+                Some(v) => v,
+                None => return None,
+            }
+        } else {
+            let ch = base / LEDS_PER_CHANNEL;
+            (ch, ch * LEDS_PER_CHANNEL, base % LEDS_PER_CHANNEL, LEDS_PER_CHANNEL)
+        };
         let ch_skip = self
             .per_channel_skip
             .get(ch)
@@ -92,11 +111,11 @@ impl LedMap {
             .unwrap_or(self.skip_first);
 
         let shifted_in_ch = in_ch + ch_skip;
-        if shifted_in_ch >= LEDS_PER_CHANNEL {
+        if shifted_in_ch >= ch_len {
             return None;
         }
 
-        let phys = ch * LEDS_PER_CHANNEL + shifted_in_ch;
+        let phys = ch_start + shifted_in_ch;
         if phys < total_physical {
             Some(phys)
         } else {
@@ -129,5 +148,16 @@ mod tests {
         };
         assert_eq!(m.xy_to_index(0, 1), Some(19));
         assert_eq!(m.index_to_xy(19), (0, 1));
+    }
+
+    #[test]
+    fn variable_channel_lengths_preserve_leds_past_50_with_skip() {
+        let mut map = LedMap::default();
+        map.channel_lengths = vec![150, 100];
+        map.per_channel_skip = vec![1, 0];
+        assert_eq!(map.resolve(0, 250), Some(1));
+        assert_eq!(map.resolve(75, 250), Some(76));
+        assert_eq!(map.resolve(149, 250), None); // clipped at pin 0 boundary (150), not 50!
+        assert_eq!(map.resolve(150, 250), Some(150)); // pin 1 unaffected
     }
 }

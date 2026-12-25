@@ -16,15 +16,18 @@ volatile uint16_t g_leds_per_ch  = DEFAULT_LEDS_PER_CH;
 volatile uint16_t g_pin_lengths[MAX_LED_CHANNELS] = {0};
 volatile uint8_t  g_use_pin_lengths = 0;
 
-void transpose_bitplanes_rgb(const uint8_t *rgb, uint32_t *dst_planes, uint8_t num_ch, uint16_t leds_per_ch) {
-    if (g_use_pin_lengths) {
-        uint16_t max_l = active_max_leds_per_ch();
+void transpose_bitplanes_rgb_snap(const uint8_t *rgb, uint32_t *dst_planes,
+                                  uint8_t num_ch, uint16_t leds_per_ch,
+                                  uint8_t use_pin_lengths, const uint16_t pin_lengths[MAX_LED_CHANNELS],
+                                  uint16_t max_l) {
+    if (use_pin_lengths) {
+        if (max_l > MAX_LEDS_PER_CH) max_l = MAX_LEDS_PER_CH;
         size_t bp_count = (size_t)max_l * 24u;
         memset(dst_planes, 0, bp_count * sizeof(uint32_t));
 
         size_t led_offset = 0;
         for (int ch = 0; ch < MAX_LED_CHANNELS; ch++) {
-            uint16_t ch_leds = g_pin_lengths[ch];
+            uint16_t ch_leds = pin_lengths[ch];
             if (ch_leds == 0) continue;
             if (ch_leds > MAX_LEDS_PER_CH) ch_leds = MAX_LEDS_PER_CH;
             if (led_offset >= MAX_FRAME_LEDS) break;
@@ -79,4 +82,23 @@ void transpose_bitplanes_rgb(const uint8_t *rgb, uint32_t *dst_planes, uint8_t n
             }
         }
     }
+}
+
+void transpose_bitplanes_rgb(const uint8_t *rgb, uint32_t *dst_planes, uint8_t num_ch, uint16_t leds_per_ch) {
+    uint16_t snap[MAX_LED_CHANNELS];
+    uint8_t use_pl = g_use_pin_lengths;
+    uint16_t max_l = leds_per_ch;
+    if (use_pl) {
+        max_l = 0;
+        for (int i = 0; i < MAX_LED_CHANNELS; i++) {
+            uint16_t l = g_pin_lengths[i];
+            if (l > MAX_LEDS_PER_CH) l = MAX_LEDS_PER_CH;
+            snap[i] = l;
+            if (l > max_l) max_l = l;
+        }
+    } else {
+        memset(snap, 0, sizeof(snap));
+        if (max_l > MAX_LEDS_PER_CH) max_l = MAX_LEDS_PER_CH;
+    }
+    transpose_bitplanes_rgb_snap(rgb, dst_planes, num_ch, leds_per_ch, use_pl, snap, max_l);
 }

@@ -67,27 +67,18 @@ fn fill_segment_physical_mask(
         if !keep {
             continue;
         }
-        if !ledmap.map.is_empty() {
-            let s = seg.start.min(ledmap.map.len());
-            let e = (seg.start + seg.len).min(ledmap.map.len());
-            for k in s..e {
-                let p = ledmap.map[k];
-                if p < TOTAL_LEDS {
-                    mask[p] = true;
-                }
-                if let Some(cl) = ledmap.clones.get(k) {
-                    for &cp in cl {
-                        if cp < TOTAL_LEDS {
-                            mask[cp] = true;
-                        }
+        let s = seg.start.min(TOTAL_LEDS);
+        let e = seg.start.saturating_add(seg.len).min(TOTAL_LEDS);
+        for k in s..e {
+            if let Some(p) = ledmap.resolve(k, TOTAL_LEDS) {
+                mask[p] = true;
+            }
+            if let Some(cl) = ledmap.clones.get(k) {
+                for &cp in cl {
+                    if cp < TOTAL_LEDS {
+                        mask[cp] = true;
                     }
                 }
-            }
-        } else {
-            let s = seg.start.min(TOTAL_LEDS);
-            let e = (seg.start + seg.len).min(TOTAL_LEDS);
-            for p in s..e {
-                mask[p] = true;
             }
         }
     }
@@ -1457,7 +1448,13 @@ pub fn run_render_loop(
                 .iter()
                 .map(|o| o.led_count)
                 .sum::<usize>()
-                .max(cfg.segments.iter().map(|s| s.start + s.len).max().unwrap_or(0))
+                .max(
+                    cfg.segments
+                        .iter()
+                        .map(|s| s.start.saturating_add(s.len))
+                        .max()
+                        .unwrap_or(0),
+                )
                 .min(TOTAL_LEDS);
             let mut flat = Vec::with_capacity(preview_leds * 3);
             for px in &logical_buf[..preview_leds] {

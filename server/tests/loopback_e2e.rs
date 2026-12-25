@@ -240,6 +240,7 @@ fn per_psu_group_abl_isolates_groups() {
         },
     ];
     cfg.bri = 255;
+    cfg.segments[0].bri = 255;
     cfg.segments[0].col[0] = [255, 255, 255];
     cfg.psu_limits_ma.insert(0, 5000); // Cap only PSU group 0 at 5,000 mA
 
