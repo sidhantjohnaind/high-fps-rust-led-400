@@ -205,6 +205,8 @@ pub struct EngineConfig {
     pub target_fps: u32,
     #[serde(default = "default_max_fps")]
     pub max_fps: u32,
+    #[serde(default)]
+    pub auto_fps: bool,
     pub transition_ms: u16,
     pub transition_style: TransitionStyle,
     pub boot_preset: u8,
@@ -250,6 +252,7 @@ impl Default for EngineConfig {
             bri: 127,
             target_fps: default_target_fps(),
             max_fps: default_max_fps(),
+            auto_fps: false,
             transition_ms: 700,
             transition_style: TransitionStyle::Crossfade,
             boot_preset: 0,
@@ -271,6 +274,57 @@ impl Default for EngineConfig {
             mqtt_broker: None,
             mqtt_topic: "hfrl400/leds".into(),
         }
+    }
+}
+
+impl EngineConfig {
+    /// Compute the maximum safe target FPS from configured chain pin lengths (or segment fallback),
+    /// W5500 SPI throughput budget (~1.8 MB/s DDP payload per Pico), and the user's `max_fps` cap.
+    pub fn calc_auto_max_fps(&self) -> Option<u32> {
+        let max_pin_leds = self
+            .chains
+            .iter()
+            .flat_map(|c| c.pins.iter())
+            .map(|p| p.cnt)
+            .filter(|&n| n > 0)
+            .max();
+        let max_leds = match max_pin_leds {
+            Some(n) => n,
+            None => self
+                .segments
+                .iter()
+                .map(|s| s.len)
+                .filter(|&n| n > 0 && n <= 4000)
+                .max()?,
+        };
+        let wire_fps = (1_000_000.0 / (max_leds as f64 * 30.72 + 320.0)).floor() as u32;
+        let max_pico_leds = self
+            .outputs
+            .iter()
+            .map(|o| o.led_count)
+            .max()
+            .unwrap_or(0);
+        let spi_fps = if max_pico_leds > 0 {
+            1_800_000u32 / (max_pico_leds.saturating_mul(3) as u32).max(1)
+        } else {
+            1000
+        };
+        let max_cap = self.max_fps.clamp(10, 1000);
+        Some(wire_fps.min(spi_fps).min(max_cap).max(10))
+    }
+
+    /// Recompute `target_fps` when `auto_fps` is enabled. Returns `true` if `target_fps` changed.
+    pub fn apply_auto_fps(&mut self) -> bool {
+        if !self.auto_fps {
+            return false;
+        }
+        if let Some(fps) = self.calc_auto_max_fps() {
+            if self.target_fps != fps {
+                self.target_fps = fps;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -819,5 +873,63 @@ mod tests {
         assert!(rt.tick(1000, &mut cfg, &store, 12, 0)); // gap ends, global resumes!
         assert!(!rt.global_in_gap);
         assert_eq!(cfg.segments[0].fx, 209); // preset 2 from global playlist
+    }
+
+    #[test]
+    fn auto_fps_tracks_layout_changes_and_respects_fixed_mode() {
+        let mut cfg = EngineConfig::default();
+        cfg.max_fps = 400;
+        cfg.target_fps = 136;
+        cfg.auto_fps = false;
+        cfg.chains = vec![ChainDef {
+            name: "top".into(),
+            group: String::new(),
+            mode: "series".into(),
+            shift: 0,
+            locked: false,
+            pins: vec![ChainPinDef {
+                ch: 0,
+                cnt: 200,
+                skip: 0,
+                rev: false,
+                label: String::new(),
+            }],
+        }];
+        cfg.outputs = vec![OutputConfig {
+            name: "Pico 1".into(),
+            addr: "192.0.2.10:4048".into(),
+            led_count: 4400,
+            pins: 22,
+            leds_per_pin: 200,
+            pin_lengths: Vec::new(),
+            color_order: ColorOrder::Rgb,
+            abl_max_ma: 0,
+            ma_per_channel: 20,
+            psu_group: 0,
+        }];
+
+        // Fixed mode must never overwrite target_fps
+        assert!(!cfg.apply_auto_fps());
+        assert_eq!(cfg.target_fps, 136);
+
+        // Enabling auto_fps with 4400 LEDs yields SPI-limited 136 FPS
+        cfg.auto_fps = true;
+        assert_eq!(cfg.calc_auto_max_fps(), Some(136));
+        assert!(!cfg.apply_auto_fps());
+
+        // Shrinking Pico to 3960 LEDs raises auto FPS to 151
+        cfg.outputs[0].led_count = 3960;
+        assert!(cfg.apply_auto_fps());
+        assert_eq!(cfg.target_fps, 151);
+
+        // Shrinking Pico to 800 LEDs raises auto FPS to wire-limited 154 (longest pin = 200)
+        cfg.outputs[0].led_count = 800;
+        assert!(cfg.apply_auto_fps());
+        assert_eq!(cfg.target_fps, 154);
+
+        // max_fps cap always applies
+        cfg.max_fps = 120;
+        assert!(cfg.apply_auto_fps());
+        assert_eq!(cfg.target_fps, 120);
     }
 }

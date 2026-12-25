@@ -2470,7 +2470,12 @@ function calcAutoMaxFps() {
 function setMaxFpsCap(val) {
   const cap = Math.max(10, Math.min(1000, Math.round(+val || 400)));
   cfg.max_fps = cap;
-  if ((cfg.target_fps || 400) > cap) cfg.target_fps = cap;
+  if (cfg.auto_fps) {
+    const info = calcAutoMaxFps();
+    if (info.fps > 0) cfg.target_fps = info.fps;
+  } else if ((cfg.target_fps || 400) > cap) {
+    cfg.target_fps = cap;
+  }
   const el = document.getElementById('cfg-max-fps');
   if (el) el.value = String(cap);
   updateAutoFpsLabel();
@@ -2487,11 +2492,13 @@ function onFpsSelectChange(val) {
   if (val === 'auto') {
     const info = calcAutoMaxFps();
     if (info.fps <= 0) { showToast('No LEDs configured yet'); return; }
+    cfg.auto_fps = true;
     cfg.target_fps = info.fps;
   } else {
+    cfg.auto_fps = false;
     cfg.target_fps = Math.min(+val, Math.max(10, Math.min(1000, +(cfg.max_fps || 400))));
   }
-  showToast(`Target FPS: ${cfg.target_fps}`);
+  showToast(cfg.auto_fps ? `Target FPS: Auto (${cfg.target_fps})` : `Target FPS: ${cfg.target_fps}`);
   pushState();
 }
 
@@ -2533,10 +2540,23 @@ function syncUI() {
 
   updateAutoFpsLabel();
   const fpsSel = document.getElementById('fps-sel');
-  if (cfg.target_fps) {
-    fpsSel.value = [...fpsSel.options].some(o => o.value === String(cfg.target_fps)) ? String(cfg.target_fps) : 'auto';
+  fpsSel.querySelectorAll('option[data-custom]').forEach(o => o.remove());
+  if (cfg.auto_fps) {
+    fpsSel.value = 'auto';
+  } else if (cfg.target_fps) {
+    const key = String(cfg.target_fps);
+    if ([...fpsSel.options].some(o => o.value === key)) {
+      fpsSel.value = key;
+    } else {
+      const customOpt = document.createElement('option');
+      customOpt.value = key;
+      customOpt.dataset.custom = '1';
+      customOpt.textContent = `Custom (${cfg.target_fps} FPS)`;
+      fpsSel.insertBefore(customOpt, fpsSel.options[1] || null);
+      fpsSel.value = key;
+    }
   }
-  document.getElementById('stage-meta-right').textContent = `DDP v1 · ${cfg.target_fps || 400} Hz Target`;
+  document.getElementById('stage-meta-right').textContent = `DDP v1 · ${cfg.target_fps || 400} Hz Target${cfg.auto_fps ? ' (Auto)' : ''}`;
 
   document.getElementById('sw-stop-udp-off').checked = cfg.stop_udp_when_off !== false;
   document.getElementById('sw-auto-discover').checked = cfg.auto_discover !== false;
@@ -4434,6 +4454,8 @@ async function applyMergedMap() {
     }));
     cfg.segments = res.segments || cfg.segments;
     cfg.outputs = res.outputs || cfg.outputs;
+    if (res.target_fps) cfg.target_fps = res.target_fps;
+    if (res.auto_fps !== undefined) cfg.auto_fps = res.auto_fps;
     if (res.ledmap) {
       if (mapEl) mapEl.value = JSON.stringify(res.ledmap, null, 2);
       updateLedmapBanner(res.ledmap);
