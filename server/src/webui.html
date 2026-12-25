@@ -1688,6 +1688,9 @@
       <div class="card">
         <div class="card-head">
           <div class="card-title"><strong>Presets Library</strong></div>
+          <label class="fld-label" style="cursor:pointer;font-size:0.7rem" title="Unchecked keeps your mapped segment boundaries, names, and locks when applying a preset">
+            <input id="pre-apply-layout" class="sw" type="checkbox"> Overwrite layout
+          </label>
         </div>
         <div class="row">
           <input id="pre-id" class="inp mono" type="number" min="1" max="250" value="17" style="width:68px" title="Preset ID">
@@ -2813,13 +2816,16 @@ function renderSegments() {
 }
 
 /* ── PRESETS, PLAYLISTS, NIGHTLIGHT, AUDIO ── */
+function escHtml(v) {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function renderPresetsList() {
   const q = (document.getElementById('pre-search')?.value || '').toLowerCase();
-  const rows = allPresets.filter(p => p.name.toLowerCase().includes(q) || String(p.id).includes(q));
+  const rows = allPresets.filter(p => (p.name || '').toLowerCase().includes(q) || String(p.id).includes(q));
   document.getElementById('pre-list').innerHTML = rows.map(p =>
-    `<div class="list-item" onclick='applyPreset(${JSON.stringify(p)})'>
-      <span>${p.name} <span class="dim mono" style="font-size:0.68rem">· ${(p.segments||[]).length}s · bri ${p.bri}</span></span>
-      <span class="list-id">#${p.id}</span>
+    `<div class="list-item" onclick="applyPresetById(${Number(p.id)})">
+      <span>${escHtml(p.name)} <span class="dim mono" style="font-size:0.68rem">· ${(p.segments||[]).length}s · bri ${p.bri}</span></span>
+      <span class="list-id">#${Number(p.id)}</span>
     </div>`
   ).join('') || '<div class="list-item muted">No matching presets</div>';
 }
@@ -2846,7 +2852,7 @@ async function loadDailySchedule() {
     const pSel = document.getElementById('sch-on-preset');
     if (pSel) {
       pSel.innerHTML = '<option value="255">Turn ON (Keep Current Show)</option>'
-        + allPresets.map(p => `<option value="${p.id}">Preset #${p.id}: ${p.name}</option>`).join('');
+        + allPresets.map(p => `<option value="${Number(p.id)}">Preset #${Number(p.id)}: ${escHtml(p.name)}</option>`).join('');
     }
     const rules = d.schedules || [];
     const onRule = rules.find(r => r.preset_id !== 0);
@@ -2892,11 +2898,62 @@ async function saveDailySchedule() {
 }
 async function loadPresets() { allPresets = await fetch('/api/presets').then(r=>r.json()); renderPresetsList(); loadDailySchedule(); }
 async function savePreset() {
-  const p = { id: +document.getElementById('pre-id').value, name: document.getElementById('pre-name').value, bri: cfg.bri, segments: cfg.segments };
-  await fetch('/api/presets', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(p) });
+  const id = Math.round(+document.getElementById('pre-id').value);
+  if (!Number.isFinite(id) || id < 1 || id > 250) {
+    showToast('Preset ID must be between 1 and 250 (0 and 255 are reserved for schedules)');
+    return;
+  }
+  const name = (document.getElementById('pre-name').value || '').trim() || `Preset #${id}`;
+  const p = {
+    id,
+    name,
+    bri: cfg.bri ?? 127,
+    segments: JSON.parse(JSON.stringify(cfg.segments || []))
+  };
+  const resp = await fetch('/api/presets', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(p) });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    showToast(err.error || `Failed to save preset (HTTP ${resp.status})`);
+    return;
+  }
   loadPresets(); showToast(`Saved Preset #${p.id}: ${p.name}`);
 }
-function applyPreset(p) { cfg.bri = p.bri; cfg.segments = p.segments; pushState(); showToast(`Applied: ${p.name}`); }
+function applyPresetById(id) {
+  const p = allPresets.find(x => Number(x.id) === Number(id));
+  if (!p) { showToast(`Preset #${id} not found`); return; }
+  applyPreset(p);
+}
+function applyPreset(p) {
+  const overwriteLayout = Boolean(document.getElementById('pre-apply-layout')?.checked);
+  const srcSegs = Array.isArray(p.segments) ? JSON.parse(JSON.stringify(p.segments)) : [];
+  if (p.bri !== undefined && p.bri !== null) cfg.bri = p.bri;
+  cfg.on = true;
+  if (overwriteLayout || !Array.isArray(cfg.segments) || cfg.segments.length === 0) {
+    if (srcSegs.length > 0) cfg.segments = srcSegs;
+  } else if (srcSegs.length > 0) {
+    cfg.segments = cfg.segments.map((dst, idx) => {
+      const src = srcSegs[idx] || srcSegs[0];
+      return {
+        ...dst,
+        on: src.on ?? true,
+        bri: src.bri ?? dst.bri,
+        fx: src.fx,
+        pal: src.pal,
+        sx: src.sx,
+        ix: src.ix,
+        col: JSON.parse(JSON.stringify(src.col || dst.col)),
+        blend: src.blend ?? dst.blend,
+        reverse: src.reverse ?? dst.reverse,
+        mirror: src.mirror ?? dst.mirror,
+        grouping: src.grouping ?? dst.grouping,
+        spacing: src.spacing ?? dst.spacing,
+        offset: src.offset ?? dst.offset,
+      };
+    });
+  }
+  pushState();
+  showToast(overwriteLayout ? `Applied (layout overwritten): ${p.name}` : `Applied: ${p.name}`);
+}
 
 function addPlEntry() { plEntries.push({ preset_id: 1, dur_ds: 50, transition_ds: 7 }); renderPlEntries(); }
 function renderPlEntries() {
@@ -4829,11 +4886,11 @@ function renderCmd() {
     if (q && (p.name.toLowerCase().includes(q) || String(p.id) === q)) items.push({ kind: 'Pal #' + p.id, label: p.name, run: () => { showTab('colors'); selectPalette(p.id); } });
   });
   allPresets.forEach(p => {
-    if (q && p.name.toLowerCase().includes(q)) items.push({ kind: 'Preset', label: p.name, run: () => applyPreset(p) });
+    if (q && (p.name || '').toLowerCase().includes(q)) items.push({ kind: 'Preset', label: p.name, run: () => applyPresetById(p.id) });
   });
   window._cmdList = items.slice(0, 32);
   document.getElementById('cmd-results').innerHTML = window._cmdList.map((it, idx) =>
-    `<div class="cmd-item ${idx===0?'hi':''}" onclick="runCmd(${idx})"><span>${it.label}</span><span class="cmd-kind">${it.kind}</span></div>`
+    `<div class="cmd-item ${idx===0?'hi':''}" onclick="runCmd(${idx})"><span>${escHtml(it.label)}</span><span class="cmd-kind">${escHtml(it.kind)}</span></div>`
   ).join('') || '<div class="cmd-item dim">No matches found</div>';
 }
 function runCmd(idx) { const it = window._cmdList?.[idx]; if (it) { it.run(); closeCmd(); } }

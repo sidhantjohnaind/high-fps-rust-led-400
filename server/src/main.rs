@@ -6,7 +6,9 @@ use arc_swap::ArcSwap;
 
 use ws2811_server::api::{build_router, AppState};
 use ws2811_server::audio::{spawn_audio_listener, AudioChannel};
-use ws2811_server::automation::{load_or_default, AutomationRuntime, AutomationStore, EngineConfig};
+use ws2811_server::automation::{
+    apply_global_preset, load_or_default, AutomationRuntime, AutomationStore, EngineConfig,
+};
 use ws2811_server::discovery::{spawn_pico_monitor, PicoStatusSnapshot};
 use ws2811_server::engine::{run_render_loop, Telemetry, TestOverride, TOTAL_LEDS};
 use ws2811_server::integrations::{publish_ha_discovery_mqtt, spawn_hyperion_listener};
@@ -16,15 +18,20 @@ use ws2811_server::text_gif::TextMediaState;
 
 #[tokio::main]
 async fn main() {
-    let config_store = Arc::new(ArcSwap::from_pointee(load_or_default::<EngineConfig>(
-        Path::new("data/cfg.json"),
-    )));
+    let mut initial_cfg = load_or_default::<EngineConfig>(Path::new("data/cfg.json"));
+    let initial_auto = load_or_default::<AutomationStore>(Path::new("data/presets.json"));
+    if (1..=250).contains(&initial_cfg.boot_preset) {
+        if let Some(preset) = initial_auto.presets.get(&initial_cfg.boot_preset) {
+            initial_cfg.on = true;
+            apply_global_preset(&mut initial_cfg, &initial_auto, preset);
+            initial_cfg.apply_auto_fps();
+        }
+    }
+    let config_store = Arc::new(ArcSwap::from_pointee(initial_cfg));
     let ledmap_store = Arc::new(ArcSwap::from_pointee(load_or_default::<LedMap>(
         Path::new("data/ledmap.json"),
     )));
-    let automation_store = Arc::new(Mutex::new(load_or_default::<AutomationStore>(
-        Path::new("data/presets.json"),
-    )));
+    let automation_store = Arc::new(Mutex::new(initial_auto));
     let rt_chan = Arc::new(RealtimeChannel::new(TOTAL_LEDS));
     let audio_chan = Arc::new(AudioChannel::new());
     let telemetry = Arc::new(Mutex::new(Telemetry::default()));
@@ -75,6 +82,7 @@ async fn main() {
                         false
                     };
                     if changed {
+                        cfg.apply_auto_fps();
                         auto_cfg.store(Arc::new(cfg));
                     }
                 }

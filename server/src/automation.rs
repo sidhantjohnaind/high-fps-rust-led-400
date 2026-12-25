@@ -208,6 +208,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub auto_fps: bool,
     pub transition_ms: u16,
+    #[serde(skip)]
+    pub transition_override_ms: Option<u16>,
     pub transition_style: TransitionStyle,
     pub boot_preset: u8,
     #[serde(default = "default_tz_mins")]
@@ -254,6 +256,7 @@ impl Default for EngineConfig {
             max_fps: default_max_fps(),
             auto_fps: false,
             transition_ms: 700,
+            transition_override_ms: None,
             transition_style: TransitionStyle::Crossfade,
             boot_preset: 0,
             tz_offset_mins: default_tz_mins(),
@@ -478,6 +481,8 @@ pub fn solar_times_mins(day_of_year: u16, lat: f32, lon: f32, tz_offset_mins: i1
 }
 
 fn apply_preset_look_to_seg(dst: &mut SegmentConfig, src: &SegmentConfig) {
+    dst.on = src.on;
+    dst.bri = src.bri;
     dst.fx = src.fx;
     dst.pal = src.pal;
     dst.sx = src.sx;
@@ -491,19 +496,20 @@ fn apply_preset_look_to_seg(dst: &mut SegmentConfig, src: &SegmentConfig) {
     dst.offset = src.offset;
 }
 
-/// Applies a global preset without overwriting segments pinned to a per-segment playlist
-/// and without fighting Nightlight's global brightness fade.
-fn apply_global_preset(cfg: &mut EngineConfig, store: &AutomationStore, preset: &Preset) {
+/// Applies a global preset while preserving existing segment boundaries/names/locks,
+/// skipping segments pinned to a per-segment playlist (unless global overrides),
+/// and never fighting Nightlight's global brightness fade.
+pub fn apply_global_preset(cfg: &mut EngineConfig, store: &AutomationStore, preset: &Preset) {
     if !cfg.nightlight.on {
         cfg.bri = preset.bri;
     }
-    let global_wins = store.global_overrides_segments && store.active_playlist.is_some();
-    if global_wins || store.segment_playlists.is_empty() {
+    if cfg.segments.is_empty() {
         cfg.segments = preset.segments.clone();
         return;
     }
+    let global_wins = store.global_overrides_segments && store.active_playlist.is_some();
     for (idx, dst) in cfg.segments.iter_mut().enumerate() {
-        if store.segment_playlists.contains_key(&idx) {
+        if !global_wins && store.segment_playlists.contains_key(&idx) {
             continue; // Conflict rule: per-segment playlist owns this segment
         }
         if let Some(src) = preset.segments.get(idx).or_else(|| preset.segments.first()) {
@@ -590,7 +596,7 @@ impl AutomationRuntime {
                             let next_entry = &pl.entries[self.playlist_entry_idx];
                             if let Some(preset) = store.presets.get(&next_entry.preset_id) {
                                 apply_global_preset(cfg, store, preset);
-                                cfg.transition_ms = next_entry.transition_ds.saturating_mul(100);
+                                cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
                                 changed = true;
                             }
                         }
@@ -610,7 +616,7 @@ impl AutomationRuntime {
                                     let next_entry = &pl.entries[self.playlist_entry_idx];
                                     if let Some(preset) = store.presets.get(&next_entry.preset_id) {
                                         apply_global_preset(cfg, store, preset);
-                                        cfg.transition_ms = next_entry.transition_ds.saturating_mul(100);
+                                        cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
                                         changed = true;
                                     }
                                 }
@@ -658,7 +664,7 @@ impl AutomationRuntime {
                 if let Some(preset) = store.presets.get(&next_entry.preset_id) {
                     if let Some(src) = preset.segments.get(seg_idx).or_else(|| preset.segments.first()) {
                         apply_preset_look_to_seg(&mut cfg.segments[seg_idx], src);
-                        cfg.transition_ms = next_entry.transition_ds.saturating_mul(100);
+                        cfg.transition_override_ms = Some(next_entry.transition_ds.saturating_mul(100));
                         changed = true;
                     }
                 }
@@ -725,8 +731,7 @@ impl AutomationRuntime {
                         changed = true;
                     } else if let Some(preset) = store.presets.get(&rule.preset_id) {
                         cfg.on = true;
-                        cfg.bri = preset.bri;
-                        cfg.segments = preset.segments.clone();
+                        apply_global_preset(cfg, store, preset);
                         changed = true;
                     }
                 }
@@ -931,5 +936,112 @@ mod tests {
         cfg.max_fps = 120;
         assert!(cfg.apply_auto_fps());
         assert_eq!(cfg.target_fps, 120);
+    }
+
+    #[test]
+    fn preset_apply_preserves_layout_locks_and_transition_default() {
+        let mut cfg = EngineConfig::default();
+        cfg.transition_ms = 700;
+        cfg.bri = 100;
+        cfg.segments = vec![
+            SegmentConfig {
+                id: 0,
+                name: "top edge".into(),
+                start: 0,
+                len: 200,
+                locked: true,
+                on: false,
+                bri: 20,
+                fx: 1,
+                ..Default::default()
+            },
+            SegmentConfig {
+                id: 1,
+                name: "fall".into(),
+                start: 200,
+                len: 500,
+                locked: true,
+                on: true,
+                bri: 255,
+                fx: 2,
+                ..Default::default()
+            },
+        ];
+
+        let mut store = AutomationStore::default();
+        store.presets.insert(
+            10,
+            Preset {
+                id: 10,
+                name: "Full Strip".into(),
+                bri: 200,
+                segments: vec![SegmentConfig {
+                    id: 0,
+                    name: String::new(),
+                    start: 0,
+                    len: 2200,
+                    locked: false,
+                    on: true,
+                    bri: 180,
+                    fx: 49,
+                    pal: 8,
+                    ..Default::default()
+                }],
+            },
+        );
+        store.playlists.insert(
+            1,
+            Playlist {
+                id: 1,
+                name: "PL".into(),
+                entries: vec![
+                    PlaylistEntry { preset_id: 10, dur_ds: 10, transition_ds: 3 },
+                    PlaylistEntry { preset_id: 10, dur_ds: 10, transition_ds: 5 },
+                ],
+                repeat: 0,
+                target_seg: None,
+                gap_secs: 0,
+            },
+        );
+        store.active_playlist = Some(1);
+
+        let mut rt = AutomationRuntime::default();
+        assert!(rt.tick(1000, &mut cfg, &store, 12, 0));
+
+        // Layout, names, and locks preserved
+        assert_eq!(cfg.segments.len(), 2);
+        assert_eq!(cfg.segments[0].name, "top edge");
+        assert_eq!(cfg.segments[0].start, 0);
+        assert_eq!(cfg.segments[0].len, 200);
+        assert!(cfg.segments[0].locked);
+        assert_eq!(cfg.segments[1].name, "fall");
+        assert_eq!(cfg.segments[1].len, 500);
+        assert!(cfg.segments[1].locked);
+
+        // Look fields including on/bri were applied
+        assert!(cfg.segments[0].on);
+        assert_eq!(cfg.segments[0].bri, 180);
+        assert_eq!(cfg.segments[0].fx, 49);
+        assert_eq!(cfg.segments[0].pal, 8);
+
+        // transition_ms stays untouched; override carries playlist transition duration
+        assert_eq!(cfg.transition_ms, 700);
+        assert_eq!(cfg.transition_override_ms, Some(500));
+
+        // Nightlight prevents scheduled preset from overriding global brightness
+        cfg.bri = 40;
+        cfg.nightlight.on = true;
+        store.schedules.push(ScheduleRule {
+            enabled: true,
+            hour: 12,
+            minute: 1,
+            preset_id: 10,
+            days_mask: 0x7F,
+            trigger: ScheduleTrigger::Clock,
+            offset_mins: 0,
+        });
+        assert!(rt.tick(0, &mut cfg, &store, 12, 1));
+        assert_eq!(cfg.bri, 40);
+        assert_eq!(cfg.segments.len(), 2);
     }
 }
