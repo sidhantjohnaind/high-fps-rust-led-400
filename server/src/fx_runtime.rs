@@ -1009,11 +1009,15 @@ impl SegFxState {
 /// Reusable pool of per-segment states stored on the render thread.
 pub struct SegFxPool {
     slots: Vec<(u8, SegFxState)>,
+    legacy_particles: Vec<(u8, u8, usize, crate::effects::ParticlePool)>,
 }
 
 impl Default for SegFxPool {
     fn default() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            legacy_particles: Vec::new(),
+        }
     }
 }
 
@@ -1026,6 +1030,40 @@ impl SegFxPool {
         self.slots.push((seg_id, SegFxState::new(seed)));
         let last = self.slots.len() - 1;
         &mut self.slots[last].1
+    }
+
+    /// Per-segment isolated particle pool for legacy particle modes `39..=41`.
+    /// Resets automatically when the segment switches mode or changes length.
+    pub fn legacy_particles_mut(
+        &mut self,
+        seg_id: u8,
+        mode: u8,
+        len: usize,
+    ) -> &mut crate::effects::ParticlePool {
+        if let Some(pos) = self.legacy_particles.iter().position(|(id, _, _, _)| *id == seg_id) {
+            if self.legacy_particles[pos].1 != mode || self.legacy_particles[pos].2 != len {
+                let seed = 0x1234_5678u32 ^ ((seg_id as u32 + 1).wrapping_mul(0x9E37_79B9));
+                self.legacy_particles[pos].1 = mode;
+                self.legacy_particles[pos].2 = len;
+                self.legacy_particles[pos].3 = crate::effects::ParticlePool {
+                    rng_state: seed.max(1),
+                    ..Default::default()
+                };
+            }
+            return &mut self.legacy_particles[pos].3;
+        }
+        let seed = 0x1234_5678u32 ^ ((seg_id as u32 + 1).wrapping_mul(0x9E37_79B9));
+        self.legacy_particles.push((
+            seg_id,
+            mode,
+            len,
+            crate::effects::ParticlePool {
+                rng_state: seed.max(1),
+                ..Default::default()
+            },
+        ));
+        let last = self.legacy_particles.len() - 1;
+        &mut self.legacy_particles[last].3
     }
 }
 

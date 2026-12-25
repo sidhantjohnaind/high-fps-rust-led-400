@@ -964,7 +964,12 @@ pub fn render_frame_with_fx(
 
             if (39..=41).contains(&seg.fx) {
                 particle_buf[..virt_len].fill([0, 0, 0]);
-                particles.step(
+                let p_pool = if let Some(pool) = fx_pool.as_deref_mut() {
+                    pool.legacy_particles_mut(seg.id.min(255) as u8, seg.fx as u8, virt_len)
+                } else {
+                    &mut *particles
+                };
+                p_pool.step(
                     virt_len,
                     seg.fx as u8,
                     seg.sx,
@@ -1076,6 +1081,14 @@ pub fn render_frame_with_fx(
         }
     }
 
+    flush_physical_post_process(cfg, physical_buf);
+
+    (rt_active, rt_proto)
+}
+
+/// Apply per-output ABL, shared PSU-group ABL, and wire color-order swizzle consistently
+/// across both steady-state and transition frames.
+fn flush_physical_post_process(cfg: &EngineConfig, physical_buf: &mut [u8; TOTAL_LEDS * 3]) {
     let mut offset_leds = 0usize;
     for out in &cfg.outputs {
         let end_leds = (offset_leds + out.led_count).min(TOTAL_LEDS);
@@ -1123,8 +1136,6 @@ pub fn render_frame_with_fx(
         }
         offset_leds = end_leds;
     }
-
-    (rt_active, rt_proto)
 }
 
 #[cfg(target_os = "linux")]
@@ -1251,7 +1262,8 @@ pub fn run_render_loop(
                 );
             *prev_logical_buf = *logical_buf;
             trans_frame = 0;
-            trans_total_frames = ((cfg.transition_ms as u64 * fps) / 1000).max(1);
+            let t_ms = cfg.transition_override_ms.unwrap_or(cfg.transition_ms) as u64;
+            trans_total_frames = ((t_ms * fps) / 1000).max(1);
         }
 
         let t_render = Instant::now();
@@ -1393,15 +1405,7 @@ pub fn run_render_loop(
                             }
                         }
                     }
-                    let mut abl_off = 0usize;
-                    for out in &cfg.outputs {
-                        let end_leds = (abl_off + out.led_count).min(TOTAL_LEDS);
-                        if end_leds > abl_off {
-                            let slice = &mut physical_buf[abl_off * 3..end_leds * 3];
-                            apply_abl(slice, out.abl_max_ma, out.ma_per_channel);
-                        }
-                        abl_off = end_leds;
-                    }
+                    flush_physical_post_process(&cfg, &mut physical_buf);
                     trans_frame += 1;
                 }
                 (rta, rtp, in_trans, false)
@@ -2123,5 +2127,52 @@ mod tests {
         assert_eq!(p12, &phys[22 * 3..22 * 3 + 3]);
         assert_eq!(&phys[32 * 3..32 * 3 + 3], &[0, 0, 0]);
         assert_ne!(p10, &[0, 0, 0]);
+    }
+
+    #[test]
+    fn post_process_applies_color_order_and_psu_group_abl() {
+        let mut cfg = EngineConfig::default();
+        cfg.outputs = vec![crate::automation::OutputConfig {
+            name: "GRB-Out".into(),
+            addr: "192.0.2.10:4048".into(),
+            led_count: 100,
+            pins: 1,
+            leds_per_pin: 100,
+            pin_lengths: Vec::new(),
+            color_order: crate::color::ColorOrder::Grb,
+            abl_max_ma: 0,
+            ma_per_channel: 20,
+            psu_group: 0,
+        }];
+        cfg.psu_limits_ma.insert(0, 1000); // Forces scaling on 100 bright LEDs
+
+        let mut phys = [0u8; TOTAL_LEDS * 3];
+        for i in 0..100 {
+            phys[i * 3] = 200; // R
+            phys[i * 3 + 1] = 50; // G
+            phys[i * 3 + 2] = 0; // B
+        }
+        flush_physical_post_process(&cfg, &mut phys);
+
+        // Must be scaled down by PSU-group ABL AND swizzled RGB -> GRB (G first, R second)
+        assert!(phys[1] < 200, "expected PSU-group scaling, got R={}", phys[1]);
+        assert!(phys[0] < phys[1], "expected GRB swizzle (G={} < R={})", phys[0], phys[1]);
+        assert_eq!(phys[2], 0);
+    }
+
+    #[test]
+    fn legacy_particle_pool_is_isolated_per_segment_and_resets_on_mode_change() {
+        let mut pool = SegFxPool::default();
+        let pal = builtin_palettes();
+        let mut out_a = [[0u8; 3]; 30];
+        let mut out_b = [[0u8; 3]; 30];
+
+        pool.legacy_particles_mut(0, 39, 30).step(30, 39, 128, &pal[0], &mut out_a);
+        pool.legacy_particles_mut(1, 41, 30).step(30, 41, 128, &pal[0], &mut out_b);
+        // Switching seg 0 to mode 40 resets seg 0 without disturbing seg 1
+        let rng_b_before = pool.legacy_particles_mut(1, 41, 30).rng_state;
+        pool.legacy_particles_mut(0, 40, 30).step(30, 40, 128, &pal[0], &mut out_a);
+        let rng_b_after = pool.legacy_particles_mut(1, 41, 30).rng_state;
+        assert_eq!(rng_b_before, rng_b_after);
     }
 }

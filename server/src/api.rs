@@ -213,11 +213,29 @@ async fn get_presets(State(st): State<AppState>) -> Json<Vec<Preset>> {
     Json(auto.presets.values().cloned().collect())
 }
 
-async fn save_preset(State(st): State<AppState>, Json(p): Json<Preset>) -> Json<Preset> {
+async fn save_preset(
+    State(st): State<AppState>,
+    Json(mut p): Json<Preset>,
+) -> (StatusCode, Json<Value>) {
+    if !(1..=250).contains(&p.id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Preset ID must be between 1 and 250 (0 and 255 are reserved for schedules)"
+            })),
+        );
+    }
+    let trimmed = p.name.trim();
+    p.name = if trimmed.is_empty() {
+        format!("Preset #{}", p.id)
+    } else {
+        trimmed.to_string()
+    };
     let mut auto = st.automation.lock().unwrap();
     auto.presets.insert(p.id, p.clone());
     save_atomic_logged(Path::new("data/presets.json"), &*auto);
-    Json(p)
+    (StatusCode::OK, Json(serde_json::to_value(p).unwrap_or_else(|_| json!({"ok": true}))))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
