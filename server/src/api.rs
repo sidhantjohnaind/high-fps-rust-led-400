@@ -97,8 +97,12 @@ async fn get_state(State(st): State<AppState>) -> Json<EngineConfig> {
 
 async fn post_state(
     State(st): State<AppState>,
-    Json(new_cfg): Json<EngineConfig>,
+    Json(mut new_cfg): Json<EngineConfig>,
 ) -> Json<EngineConfig> {
+    new_cfg.max_fps = new_cfg.max_fps.clamp(10, 1000);
+    if !new_cfg.apply_auto_fps() {
+        new_cfg.target_fps = new_cfg.target_fps.clamp(10, new_cfg.max_fps);
+    }
     {
         let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.config.store(Arc::new(new_cfg.clone()));
@@ -677,6 +681,7 @@ async fn post_pico_config(
                     o.pin_lengths.clear();
                     o.led_count = total;
                 }
+                fresh.apply_auto_fps();
                 st.config.store(Arc::new(fresh.clone()));
                 save_atomic_logged(Path::new("data/cfg.json"), &fresh);
                 if found {
@@ -686,11 +691,11 @@ async fn post_pico_config(
                         save_atomic_logged(Path::new("data/ledmap.json"), &new_ledmap);
                     }
                 }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "ip": ip, "pins": req.pins, "leds_per_pin": req.leds_per_pin, "led_count": total, "target_fps": fresh.target_fps, "auto_fps": fresh.auto_fps })),
+                )
             }
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "ip": ip, "pins": req.pins, "leds_per_pin": req.leds_per_pin, "led_count": total })),
-            )
         }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
@@ -843,20 +848,23 @@ async fn post_pico_pin_lengths(
                     st.ledmap.store(Arc::new(new_ledmap.clone()));
                     save_atomic_logged(Path::new("data/ledmap.json"), &new_ledmap);
                 }
+                fresh.apply_auto_fps();
                 st.config.store(Arc::new(fresh.clone()));
                 save_atomic_logged(Path::new("data/cfg.json"), &fresh);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "ip": ip,
+                        "pins": active_pins,
+                        "max_leds_per_pin": max_l,
+                        "led_count": total,
+                        "pin_lengths": req.lengths,
+                        "target_fps": fresh.target_fps,
+                        "auto_fps": fresh.auto_fps
+                    })),
+                )
             }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "ip": ip,
-                    "pins": active_pins,
-                    "max_leds_per_pin": max_l,
-                    "led_count": total,
-                    "pin_lengths": req.lengths
-                })),
-            )
         }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
@@ -1177,9 +1185,14 @@ fn safe_backup_id(raw: &str) -> Option<String> {
 async fn apply_bundle(st: &AppState, bundle: &SettingsBundle) {
     {
         let _guard = crate::automation::cfg_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        st.config.store(Arc::new(bundle.cfg.clone()));
+        let mut cfg = bundle.cfg.clone();
+        cfg.max_fps = cfg.max_fps.clamp(10, 1000);
+        if !cfg.apply_auto_fps() {
+            cfg.target_fps = cfg.target_fps.clamp(10, cfg.max_fps);
+        }
+        st.config.store(Arc::new(cfg.clone()));
         st.ledmap.store(Arc::new(bundle.ledmap.clone()));
-        save_atomic_logged(Path::new("data/cfg.json"), &bundle.cfg);
+        save_atomic_logged(Path::new("data/cfg.json"), &cfg);
         save_atomic_logged(Path::new("data/ledmap.json"), &bundle.ledmap);
     }
     // Best-effort sync pin lengths to configured Picos
@@ -1689,6 +1702,7 @@ async fn post_chains(
             Json(json!({ "ok": false, "error": format!("Failed to save ledmap.json: {}", e) })),
         );
     }
+    cfg.apply_auto_fps();
     if let Err(e) = save_atomic(Path::new("data/cfg.json"), &cfg) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1707,6 +1721,8 @@ async fn post_chains(
             "chain_groups": cfg.chain_groups,
             "segments": cfg.segments,
             "outputs": cfg.outputs,
+            "target_fps": cfg.target_fps,
+            "auto_fps": cfg.auto_fps,
             "ledmap": new_ledmap,
             "mapped": map_arr.len(),
             "warnings": warnings

@@ -1044,7 +1044,8 @@ pub fn render_frame_with_fx(
     let bright_scale = if cfg.on { (cfg.bri as u32 * 4095) / 255 } else { 0 };
     // Use 16-frame temporal dithering only at high FPS (>= 200 Hz) where the cycle is invisible;
     // at lower FPS use static round-to-nearest (+8) so dimmed colors never shimmer/flicker.
-    let dither = if cfg.target_fps >= 200 {
+    let eff_fps = cfg.target_fps.clamp(10, cfg.max_fps.clamp(10, 1000));
+    let dither = if eff_fps >= 200 {
         DITHER_BAYER16[(frame_idx & 0x0F) as usize]
     } else {
         8
@@ -1363,7 +1364,7 @@ pub fn run_render_loop(
                     );
                     // Re-flush blended logical_buf -> physical_buf so Picos actually see the transition!
                     let bright_scale = if cfg.on { (cfg.bri as u32 * 4095) / 255 } else { 0 };
-                    let dither = if cfg.target_fps >= 200 {
+                    let dither = if target_fps >= 200 {
                         DITHER_BAYER16[(anim_frame & 0x0F) as usize]
                     } else {
                         8
