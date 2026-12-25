@@ -291,9 +291,12 @@ bool ota_handle_packet(
         }
         uint32_t erase_len = (total + FLASH_SECTOR_SIZE - 1u) & ~(FLASH_SECTOR_SIZE - 1u);
         multicore_lockout_start_blocking();
-        uint32_t ints = save_and_disable_interrupts();
-        flash_range_erase(OTA_STAGE_OFFSET, erase_len);
-        restore_interrupts(ints);
+        for (uint32_t eoff = 0; eoff < erase_len; eoff += FLASH_SECTOR_SIZE) {
+            watchdog_update();
+            uint32_t ints = save_and_disable_interrupts();
+            flash_range_erase(OTA_STAGE_OFFSET + eoff, FLASH_SECTOR_SIZE);
+            restore_interrupts(ints);
+        }
         multicore_lockout_end_blocking();
 
         ota_total_len = total;

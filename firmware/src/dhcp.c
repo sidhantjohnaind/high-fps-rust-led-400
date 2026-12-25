@@ -143,6 +143,7 @@ bool dhcp_acquire(w5500_net_config_t *cfg, uint8_t node_id, uint32_t timeout_ms)
     uint64_t next_tx = 0;
 
     bool requesting = false;
+    uint8_t req_attempts = 0;
     uint8_t offered_ip[4] = {0};
     uint8_t server_id[4] = {0};
     dhcp_reply_t rep;
@@ -151,9 +152,15 @@ bool dhcp_acquire(w5500_net_config_t *cfg, uint8_t node_id, uint32_t timeout_ms)
         watchdog_update();
         uint64_t now = time_us_64();
         if (now >= next_tx) {
+            if (requesting && req_attempts >= 2) {
+                requesting = false;
+                req_attempts = 0;
+                xid = dhcp_make_xid(cfg->mac, node_id);
+            }
             size_t tlen = requesting
                 ? dhcp_build_packet(tx, DHCP_MSG_REQUEST, xid, cfg->mac, node_id, offered_ip, server_id)
                 : dhcp_build_packet(tx, DHCP_MSG_DISCOVER, xid, cfg->mac, node_id, NULL, NULL);
+            if (requesting) req_attempts++;
             w5500_ensure_udp_socket(DHCP_SOCK, DHCP_CLIENT_PORT);
             w5500_send_udp_broadcast(DHCP_SOCK, DHCP_SERVER_PORT, tx, tlen);
             next_tx = now + 900000u;
@@ -165,6 +172,7 @@ bool dhcp_acquire(w5500_net_config_t *cfg, uint8_t node_id, uint32_t timeout_ms)
                 memcpy(offered_ip, rep.yiaddr, 4);
                 memcpy(server_id, rep.server_id, 4);
                 requesting = true;
+                req_attempts = 0;
                 next_tx = 0; // Send REQUEST immediately
             } else if (requesting && rep.msg_type == DHCP_MSG_ACK) {
                 memcpy(cfg->ip, rep.yiaddr, 4);
@@ -174,6 +182,7 @@ bool dhcp_acquire(w5500_net_config_t *cfg, uint8_t node_id, uint32_t timeout_ms)
                 return true;
             } else if (rep.msg_type == DHCP_MSG_NAK) {
                 requesting = false;
+                req_attempts = 0;
                 xid = dhcp_make_xid(cfg->mac, node_id);
                 next_tx = now + 200000u;
             }

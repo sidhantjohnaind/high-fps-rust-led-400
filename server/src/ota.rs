@@ -66,8 +66,14 @@ pub fn extract_rp2040_image(raw: &[u8]) -> Result<Vec<u8>, String> {
             if target < XIP_BASE {
                 continue;
             }
+            let Some(end) = target.checked_add(size as u32) else {
+                return Err("UF2 block address overflow".into());
+            };
+            if (end - XIP_BASE) as usize > OTA_MAX_SIZE {
+                return Err(format!("UF2 block exceeds max OTA size {}", OTA_MAX_SIZE));
+            }
             min_addr = min_addr.min(target);
-            max_end = max_end.max(target + size as u32);
+            max_end = max_end.max(end);
             blocks.push((target, &blk[32..32 + size]));
         }
         if blocks.is_empty() || min_addr != XIP_BASE {

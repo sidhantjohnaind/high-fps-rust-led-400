@@ -135,10 +135,23 @@ impl TextMediaState {
     }
 
     pub fn render_gif_pixel(&self, mx: usize, my: usize, frame_idx: u64) -> [u8; 3] {
+        self.render_gif_pixel_at_fps(mx, my, frame_idx, 400)
+    }
+
+    pub fn render_gif_pixel_at_fps(
+        &self,
+        mx: usize,
+        my: usize,
+        frame_idx: u64,
+        fps: u32,
+    ) -> [u8; 3] {
         if self.gif.frames.is_empty() || self.gif.width == 0 || self.gif.height == 0 {
             return [0, 0, 0];
         }
-        let frames_per_gif = ((self.gif.frame_delay_ms.max(10) * 400) / 1000).max(1) as u64;
+        let frames_per_gif = ((self.gif.frame_delay_ms.max(10) as u64)
+            .saturating_mul(fps.max(1) as u64)
+            / 1000)
+            .max(1);
         let g_idx = ((frame_idx / frames_per_gif) as usize) % self.gif.frames.len();
         let gx = mx % self.gif.width;
         let gy = my % self.gif.height;
