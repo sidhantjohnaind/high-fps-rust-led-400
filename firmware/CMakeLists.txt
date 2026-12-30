@@ -48,12 +48,12 @@ foreach(var STATIC_IP_A STATIC_IP_B STATIC_IP_C STATIC_GW_D)
     endif()
 endforeach()
 
-if(DEFINED NUM_CHANNELS)
-    target_compile_definitions(ws2811_pico_ddp PRIVATE NUM_CHANNELS=${NUM_CHANNELS})
+if(DEFINED DEFAULT_NUM_CHANNELS)
+    target_compile_definitions(ws2811_pico_ddp PRIVATE DEFAULT_NUM_CHANNELS=${DEFAULT_NUM_CHANNELS})
 endif()
 
-if(DEFINED LEDS_PER_CH)
-    target_compile_definitions(ws2811_pico_ddp PRIVATE LEDS_PER_CH=${LEDS_PER_CH})
+if(DEFINED DEFAULT_LEDS_PER_CH)
+    target_compile_definitions(ws2811_pico_ddp PRIVATE DEFAULT_LEDS_PER_CH=${DEFAULT_LEDS_PER_CH})
 endif()
 
 if(DEFINED SELF_TEST_RGB)

@@ -15,7 +15,7 @@
 #endif
 
 #ifndef DEFAULT_LEDS_PER_CH
-#define DEFAULT_LEDS_PER_CH 100
+#define DEFAULT_LEDS_PER_CH 50
 #endif
 
 extern const uint8_t LED_PINS[MAX_LED_CHANNELS];

@@ -241,6 +241,36 @@ pub fn selectable_palette(id: usize, custom: &[Palette], builtins: &[Palette]) -
     }
 }
 
+/// Zero-alloc palette lookup for the 400 Hz render loop.
+/// Borrows directly from `custom` or `builtins` without cloning, or populates the
+/// caller-owned `scratch` buffer for procedural palettes (allocating zero bytes
+/// once `scratch.stops` has capacity >= 3).
+pub fn selectable_palette_cached<'a>(
+    id: usize,
+    custom: &'a [Palette],
+    builtins: &'a [Palette],
+    scratch: &'a mut Palette,
+) -> &'a Palette {
+    if let Some(p) = custom.iter().find(|p| p.id == id) {
+        return p;
+    }
+    if let Some(p) = builtins.iter().find(|p| p.id == id) {
+        return p;
+    }
+    if scratch.id != id || scratch.stops.len() != 3 {
+        let h0 = ((id.wrapping_mul(53)) & 0xFF) as u8;
+        let h1 = h0.wrapping_add(((id.wrapping_mul(29)) & 0x7F) as u8 + 20);
+        let h2 = h1.wrapping_add(((id.wrapping_mul(41)) & 0x7F) as u8 + 20);
+        scratch.id = id;
+        scratch.name.clear();
+        scratch.stops.clear();
+        scratch.stops.push((0, hsv_to_rgb(h0, 255, 255)));
+        scratch.stops.push((128, hsv_to_rgb(h1, 220, 255)));
+        scratch.stops.push((255, hsv_to_rgb(h2, 255, 255)));
+    }
+    scratch
+}
+
 /// 4,096-entry gamma 2.2 LUT (12-bit input -> 8.4 fixed-point output for temporal dithering)
 pub fn build_gamma_lut() -> [u16; 4096] {
     let mut lut = [0u16; 4096];

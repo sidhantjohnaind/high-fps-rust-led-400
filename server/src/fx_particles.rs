@@ -115,7 +115,10 @@ fn ps_rand16_lim(rng: &mut u64, lim: u16) -> u16 {
 
 #[inline(always)]
 fn ps_rand16_range(rng: &mut u64, min: u16, lim: u16) -> u16 {
-    let delta = lim.wrapping_sub(min);
+    if lim <= min {
+        return min;
+    }
+    let delta = lim - min;
     ps_rand16_lim(rng, delta).wrapping_add(min)
 }
 
@@ -143,6 +146,36 @@ fn calc_force_dv(force: i8, counter: &mut u8) -> i32 {
 /// Exact port of `checkBoundsAndWrap` from `FXparticleSystem.cpp`.
 /// Returns `false` if out of bounds by more than `particleradius`.
 #[inline]
+fn wrapped_delta(d: i32, span: i32) -> i32 {
+    if span <= 1 {
+        return d;
+    }
+    let m = d.rem_euclid(span);
+    if m > (span >> 1) { m - span } else { m }
+}
+
+#[inline]
+fn in_bin_wrapped(pos: i32, bin_start: i32, bin_end: i32, span: i32, wrap: bool) -> bool {
+    if pos >= bin_start && pos <= bin_end {
+        return true;
+    }
+    if wrap && span > 0 {
+        if bin_start < 0
+            && pos >= bin_start.saturating_add(span)
+            && pos <= bin_end.saturating_add(span)
+        {
+            return true;
+        }
+        if bin_end >= span
+            && pos >= bin_start.saturating_sub(span)
+            && pos <= bin_end.saturating_sub(span)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_bounds_and_wrap(position: &mut i32, max: i32, particleradius: i32, wrap: bool) -> bool {
     if max < 0 {
         return false;
@@ -232,15 +265,27 @@ fn blur_1d_slice(pixels: &mut [u32], blur_amount: u8, smear: bool) {
 }
 
 /// Exact port of `Segment::blur2D` for raw 2D pixel slices.
-fn blur_2d_slice(pixels: &mut [u32], cols: usize, rows: usize, blur_x: u8, blur_y: u8, smear: bool) {
-    if cols == 0 || rows == 0 || pixels.len() < cols.saturating_mul(rows) {
+fn blur_2d_slice(
+    pixels: &mut [u32],
+    cols: usize,
+    rows: usize,
+    row_stride: usize,
+    blur_x: u8,
+    blur_y: u8,
+    smear: bool,
+) {
+    if cols == 0
+        || rows == 0
+        || row_stride < cols
+        || pixels.len() < (rows - 1).saturating_mul(row_stride).saturating_add(cols)
+    {
         return;
     }
     if blur_x != 0 && cols > 1 {
         let keepx = if smear { 255 } else { 255 - blur_x };
         let seepx = blur_x >> 1;
         for row in 0..rows {
-            let base = row * cols;
+            let base = row * row_stride;
             let cur0 = pixels[base];
             let mut carryover = fast_color_scale(cur0, seepx);
             pixels[base] = fast_color_scale(cur0, keepx);
@@ -262,8 +307,8 @@ fn blur_2d_slice(pixels: &mut [u32], cols: usize, rows: usize, blur_x: u8, blur_
             let mut carryover = fast_color_scale(cur0, seepy);
             pixels[col] = fast_color_scale(cur0, keepy);
             for y in 1..rows {
-                let idx = y * cols + col;
-                let prev = (y - 1) * cols + col;
+                let idx = y * row_stride + col;
+                let prev = (y - 1) * row_stride + col;
                 let cur = pixels[idx];
                 let part = fast_color_scale(cur, seepy);
                 let new_cur = color_add(fast_color_scale(cur, keepy), carryover, false);
@@ -454,7 +499,7 @@ impl ParticleSystem2D {
         is_advanced: bool,
         size_control: bool,
     ) -> Self {
-        let num_particles = number_of_particles.max(1);
+        let num_particles = number_of_particles.clamp(1, u16::MAX as usize);
         let num_sources = number_of_sources.max(1);
         let adv = is_advanced || size_control;
 
@@ -589,12 +634,12 @@ impl ParticleSystem2D {
     }
 
     pub fn set_matrix_size(&mut self, width: usize, height: usize) {
-        let w = width.max(1) as i32;
-        let h = height.max(1) as i32;
+        let w = width.clamp(1, 511) as i32;
+        let h = height.clamp(1, 511) as i32;
         self.max_x_pixel = w - 1;
         self.max_y_pixel = h - 1;
-        self.max_x = w.saturating_mul(PS_P_RADIUS) - 1;
-        self.max_y = h.saturating_mul(PS_P_RADIUS) - 1;
+        self.max_x = (w.saturating_mul(PS_P_RADIUS) - 1).min(i16::MAX as i32);
+        self.max_y = (h.saturating_mul(PS_P_RADIUS) - 1).min(i16::MAX as i32);
     }
 
     pub fn set_wrap_x(&mut self, enable: bool) {
@@ -652,6 +697,7 @@ impl ParticleSystem2D {
             self.gforce = force;
             self.settings.use_gravity = true;
         } else {
+            self.gforce = 0;
             self.settings.use_gravity = false;
         }
     }
@@ -766,17 +812,26 @@ impl ParticleSystem2D {
 
             let hr = hard_radius as i32;
             let upward_grav = opts.use_gravity && self.gforce < 0;
-            let bounce_top = new_y < hr && !upward_grav;
-            let bounce_bot = new_y > self.max_y - hr && (!opts.use_gravity || upward_grav);
-            if opts.bounce_y && (bounce_top || bounce_bot) {
-                self.bounce(
-                    &mut part.vy,
-                    &mut part.vx,
-                    &mut new_y,
-                    self.max_y.max(0) as u32,
-                    hard_radius,
-                    rng,
-                );
+            if opts.bounce_y {
+                if hr.saturating_mul(2) >= self.max_y {
+                    new_y = (self.max_y / 2).max(0);
+                    part.vy = 0;
+                } else {
+                    let bounce_top = new_y < hr && part.vy < 0 && !upward_grav;
+                    let bounce_bot = new_y > self.max_y - hr
+                        && part.vy > 0
+                        && (!opts.use_gravity || upward_grav);
+                    if bounce_top || bounce_bot {
+                        self.bounce(
+                            &mut part.vy,
+                            &mut part.vx,
+                            &mut new_y,
+                            self.max_y.max(0) as u32,
+                            hard_radius,
+                            rng,
+                        );
+                    }
+                }
             }
 
             if !check_bounds_and_wrap(&mut new_y, self.max_y, render_radius, opts.wrap_y) {
@@ -789,7 +844,12 @@ impl ParticleSystem2D {
 
             if part.ttl > 0 {
                 if opts.bounce_x {
-                    if new_x < hr || new_x > self.max_x - hr {
+                    if hr.saturating_mul(2) >= self.max_x {
+                        new_x = (self.max_x / 2).max(0);
+                        part.vx = 0;
+                    } else if (new_x < hr && part.vx < 0)
+                        || (new_x > self.max_x - hr && part.vx > 0)
+                    {
                         self.bounce(
                             &mut part.vx,
                             &mut part.vy,
@@ -952,10 +1012,13 @@ impl ParticleSystem2D {
         let mut inc = -(*incoming_speed as i32);
         inc = (inc * self.wall_hardness as i32 + 128) >> 8;
         let hr = hard_radius as i32;
-        if *position < hr {
+        let max_pos = max_position as i32;
+        if hr.saturating_mul(2) >= max_pos {
+            *position = (max_pos / 2).max(0);
+        } else if *position < hr {
             *position = hr;
         } else {
-            *position = (max_position as i32 - hr).max(0);
+            *position = (max_pos - hr).max(0);
         }
         if self.wall_roughness != 0 {
             let inc_abs = inc.abs();
@@ -1007,18 +1070,21 @@ impl ParticleSystem2D {
 
     pub fn apply_force_all(&mut self, xforce: i8, yforce: i8) {
         let used = self.used_particles.min(self.particles.len());
-        let mut temp_counter = self.forcecounter;
+        if used == 0 {
+            return;
+        }
+        let mut xcounter = self.forcecounter & 0x0F;
+        let mut ycounter = self.forcecounter >> 4;
+        let dvx = calc_force_dv(xforce, &mut xcounter);
+        let dvy = calc_force_dv(yforce, &mut ycounter);
+        self.forcecounter = (xcounter & 0x0F) | ((ycounter << 4) & 0xF0);
+        if dvx == 0 && dvy == 0 {
+            return;
+        }
         for i in 0..used {
-            temp_counter = self.forcecounter;
-            let mut xcounter = temp_counter & 0x0F;
-            let mut ycounter = temp_counter >> 4;
-            let dvx = calc_force_dv(xforce, &mut xcounter);
-            let dvy = calc_force_dv(yforce, &mut ycounter);
-            temp_counter = (xcounter & 0x0F) | ((ycounter << 4) & 0xF0);
             self.particles[i].vx = limit_speed(self.particles[i].vx as i32 + dvx);
             self.particles[i].vy = limit_speed(self.particles[i].vy as i32 + dvy);
         }
-        self.forcecounter = temp_counter;
     }
 
     pub fn apply_angle_force_part(
@@ -1061,6 +1127,9 @@ impl ParticleSystem2D {
 
     /// Applies system gravity to a single particle without advancing `gforcecounter`.
     pub fn apply_gravity_part(&self, part: &mut PsParticle) {
+        if !self.settings.use_gravity {
+            return;
+        }
         let mut temp_counter = self.gforcecounter;
         let dv = calc_force_dv(self.gforce, &mut temp_counter);
         part.vy = limit_speed(part.vy as i32 - dv);
@@ -1118,23 +1187,22 @@ impl ParticleSystem2D {
         if env.width == 0 || env.height == 0 || env.pixels.is_empty() {
             return;
         }
+        let stride = env.width;
+        let max_rows = env.pixels.len() / stride;
+        let total_rows = env.height.min(max_rows);
         let cols = (self.max_x_pixel + 1).min(env.width as i32).max(0) as usize;
-        let rows = (self.max_y_pixel + 1).min(env.height as i32).max(0) as usize;
+        let rows = (self.max_y_pixel + 1).min(total_rows as i32).max(0) as usize;
         if cols == 0 || rows == 0 {
             return;
         }
-        let rows = rows.min(env.pixels.len() / cols);
-        if rows == 0 {
-            return;
-        }
-        let buf_len = cols * rows;
+        let clear_len = stride.saturating_mul(total_rows).min(env.pixels.len());
 
         if self.motion_blur != 0 {
-            for px in &mut env.pixels[..buf_len] {
+            for px in &mut env.pixels[..clear_len] {
                 *px = fast_color_scale(*px, self.motion_blur);
             }
         } else {
-            env.pixels[..buf_len].fill(0);
+            env.pixels[..clear_len].fill(0);
         }
 
         let nowrap = self.settings.color_by_age;
@@ -1166,11 +1234,20 @@ impl ParticleSystem2D {
                 env.pixels,
                 cols as i32 - 1,
                 rows as i32 - 1,
+                stride,
             );
         }
 
         if self.smear_blur != 0 {
-            blur_2d_slice(env.pixels, cols, rows, self.smear_blur, self.smear_blur, true);
+            blur_2d_slice(
+                env.pixels,
+                cols,
+                rows,
+                stride,
+                self.smear_blur,
+                self.smear_blur,
+                true,
+            );
         }
     }
 
@@ -1185,6 +1262,7 @@ impl ParticleSystem2D {
         pixels: &mut [u32],
         max_x_pixel: i32,
         max_y_pixel: i32,
+        row_stride: usize,
     ) {
         let mut size = self.particlesize as u32;
         if self.per_particle_size {
@@ -1192,15 +1270,14 @@ impl ParticleSystem2D {
                 size = 1 + adv.size as u32;
             }
         }
-        let matrix_x = (max_x_pixel + 1) as usize;
 
         if size == 0 {
             let x = (self.particles[particle_index].x as i32) >> PS_P_RADIUS_SHIFT;
             let y = (self.particles[particle_index].y as i32) >> PS_P_RADIUS_SHIFT;
             if x >= 0 && x <= max_x_pixel && y >= 0 && y <= max_y_pixel {
-                let idx = x as usize + (max_y_pixel - y) as usize * matrix_x;
+                let idx = x as usize + (max_y_pixel - y) as usize * row_stride;
                 if idx < pixels.len() {
-                    pixels[idx] = fast_color_scale_add_ps(pixels[idx], color, brightness);
+                    pixels[idx] = fast_color_scale_add_ps(pixels[idx], color, gamma8inv(brightness));
                 }
             }
             return;
@@ -1217,6 +1294,7 @@ impl ParticleSystem2D {
                 pixels,
                 max_x_pixel,
                 max_y_pixel,
+                row_stride,
             );
             return;
         }
@@ -1308,7 +1386,7 @@ impl ParticleSystem2D {
                 && pix_y[i] >= 0
                 && pix_y[i] <= max_y_pixel
             {
-                let idx = pix_x[i] as usize + (max_y_pixel - pix_y[i]) as usize * matrix_x;
+                let idx = pix_x[i] as usize + (max_y_pixel - pix_y[i]) as usize * row_stride;
                 if idx < pixels.len() {
                     pixels[idx] = fast_color_scale_add_ps(pixels[idx], color, pxl_bri[i]);
                 }
@@ -1328,6 +1406,7 @@ impl ParticleSystem2D {
         pixels: &mut [u32],
         max_x_pixel: i32,
         max_y_pixel: i32,
+        row_stride: usize,
     ) {
         let x_subcenter = self.particles[particle_index].x as i32;
         let y_subcenter = self.particles[particle_index].y as i32;
@@ -1374,7 +1453,7 @@ impl ParticleSystem2D {
                 render_y = render_y.rem_euclid(matrix_y);
             }
             let dy_subpixel = (py << PS_P_RADIUS_SHIFT) - y_subcenter + PS_P_HALFRADIUS;
-            let row_base = (max_y_pixel - render_y) as usize * matrix_x as usize;
+            let row_base = (max_y_pixel - render_y) as usize * row_stride;
 
             for px in x_min..=x_max {
                 let mut render_x = px;
@@ -1412,7 +1491,7 @@ impl ParticleSystem2D {
         let overlap = if use_per_size {
             512i32
         } else {
-            (self.particle_hard_radius as i32) << 1
+            ((self.particle_hard_radius as i32) << 1).saturating_add(PS_P_MAXSPEED << 1)
         };
 
         let max_bin_particles = ((used + 1) / 2).max(50);
@@ -1422,6 +1501,9 @@ impl ParticleSystem2D {
         }
 
         let span_x = self.max_x.saturating_add(1).max(1);
+        let span_y = self.max_y.saturating_add(1).max(1);
+        let wrap_x = self.settings.wrap_x;
+        let wrap_y = self.settings.wrap_y;
         let mut num_bins = ((self.max_x.max(0) + (bin_width - 1)) / bin_width).max(1) as u32;
         if used < max_bin_particles {
             num_bins = 1;
@@ -1440,14 +1522,16 @@ impl ParticleSystem2D {
 
             for _ in 0..used {
                 let p = self.particles[pidx];
-                if p.ttl > 0 && (p.x as i32) >= bin_start && (p.x as i32) <= bin_end {
+                if p.ttl > 0 && in_bin_wrapped(p.x as i32, bin_start, bin_end, span_x, wrap_x) {
                     let f = self.particle_flags[pidx];
                     if !f.outofbounds && f.collide {
                         if self.bin_indices.len() >= max_bin_particles {
                             next_frame_start_idx = pidx;
                             break;
                         }
-                        self.bin_indices.push(pidx as u16);
+                        if pidx <= u16::MAX as usize {
+                            self.bin_indices.push(pidx as u16);
+                        }
                     }
                 }
                 pidx += 1;
@@ -1486,9 +1570,11 @@ impl ParticleSystem2D {
 
                     let mut p1 = self.particles[idx_i];
                     let mut p2 = self.particles[idx_j];
-                    let dx = (p2.x as i32 + p2.vx as i32) - (p1.x as i32 + p1.vx as i32);
+                    let raw_dx = (p2.x as i32 + p2.vx as i32) - (p1.x as i32 + p1.vx as i32);
+                    let dx = if wrap_x { wrapped_delta(raw_dx, span_x) } else { raw_dx };
                     if (dx as i64 * dx as i64) < coll_dist_sq as i64 {
-                        let dy = (p2.y as i32 + p2.vy as i32) - (p1.y as i32 + p1.vy as i32);
+                        let raw_dy = (p2.y as i32 + p2.vy as i32) - (p1.y as i32 + p1.vy as i32);
+                        let dy = if wrap_y { wrapped_delta(raw_dy, span_y) } else { raw_dy };
                         if (dy as i64 * dy as i64) < coll_dist_sq as i64 {
                             Self::collide_particles(
                                 &mut p1,
@@ -1811,7 +1897,7 @@ impl ParticleSystem1D {
         number_of_sources: usize,
         is_advanced: bool,
     ) -> Self {
-        let num_particles = number_of_particles.max(1);
+        let num_particles = number_of_particles.clamp(1, u16::MAX as usize);
         let num_sources = number_of_sources.max(1);
 
         let particles = vec![PsParticle1D::default(); num_particles];
@@ -1973,6 +2059,7 @@ impl ParticleSystem1D {
             self.gforce = force;
             self.settings.use_gravity = true;
         } else {
+            self.gforce = 0;
             self.settings.use_gravity = false;
         }
     }
@@ -2050,24 +2137,33 @@ impl ParticleSystem1D {
             }
 
             let hr = hard_radius as i32;
-            if opts.bounce && (new_x < hr || new_x > self.max_x - hr) {
-                let mut bounce_this = true;
-                if opts.use_gravity {
-                    if part_flags.reversegrav {
-                        if new_x < hr {
-                            bounce_this = false;
+            if opts.bounce {
+                if hr.saturating_mul(2) >= self.max_x {
+                    new_x = (self.max_x / 2).max(0);
+                    part.vx = 0;
+                } else {
+                    let hit_left = new_x < hr && part.vx < 0;
+                    let hit_right = new_x > self.max_x - hr && part.vx > 0;
+                    if hit_left || hit_right {
+                        let mut bounce_this = true;
+                        if opts.use_gravity {
+                            if part_flags.reversegrav {
+                                if hit_left {
+                                    bounce_this = false;
+                                }
+                            } else if hit_right {
+                                bounce_this = false;
+                            }
                         }
-                    } else if new_x > hr {
-                        bounce_this = false;
-                    }
-                }
-                if bounce_this {
-                    let nvx = -((part.vx as i32 * self.wall_hardness as i32) / 255);
-                    part.vx = nvx.clamp(-127, 127) as i8;
-                    if new_x < hr {
-                        new_x = hr;
-                    } else {
-                        new_x = (self.max_x - hr).max(0);
+                        if bounce_this {
+                            let nvx = -((part.vx as i32 * self.wall_hardness as i32) / 255);
+                            part.vx = nvx.clamp(-127, 127) as i8;
+                            new_x = if hit_left {
+                                hr
+                            } else {
+                                (self.max_x - hr).max(0)
+                            };
+                        }
                     }
                 }
             }
@@ -2109,7 +2205,9 @@ impl ParticleSystem1D {
         let dv = calc_force_dv(xforce, &mut self.forcecounter);
         let used = self.used_particles.min(self.particles.len());
         for i in 0..used {
-            self.particles[i].vx = limit_speed(self.particles[i].vx as i32 + dv);
+            if !self.particle_flags[i].fixed {
+                self.particles[i].vx = limit_speed(self.particles[i].vx as i32 + dv);
+            }
         }
     }
 
@@ -2117,6 +2215,9 @@ impl ParticleSystem1D {
         let dv_raw = calc_force_dv(self.gforce, &mut self.gforcecounter);
         let used = self.used_particles.min(self.particles.len());
         for i in 0..used {
+            if self.particle_flags[i].fixed {
+                continue;
+            }
             let dv = if self.particle_flags[i].reversegrav {
                 -dv_raw
             } else {
@@ -2128,6 +2229,9 @@ impl ParticleSystem1D {
 
     /// Applies system gravity to a single particle without advancing `gforcecounter`.
     pub fn apply_gravity_part(&self, part: &mut PsParticle1D, part_flags: &PsParticleFlags1D) {
+        if !self.settings.use_gravity {
+            return;
+        }
         let mut temp_counter = self.gforcecounter;
         let mut dv = calc_force_dv(self.gforce, &mut temp_counter);
         if part_flags.reversegrav {
@@ -2145,7 +2249,7 @@ impl ParticleSystem1D {
         let friction = 255 - coefficient;
         let used = self.used_particles.min(self.particles.len());
         for i in 0..used {
-            if self.particles[i].ttl != 0 {
+            if self.particles[i].ttl != 0 && !self.particle_flags[i].fixed {
                 self.particles[i].vx =
                     ((self.particles[i].vx as i32 * friction) / 255).clamp(-127, 127) as i8;
             }
@@ -2364,6 +2468,7 @@ impl ParticleSystem1D {
         }
 
         let span_x = self.max_x.saturating_add(1).max(1);
+        let wrap = self.settings.wrap;
         let mut num_bins = ((self.max_x.max(0) + (bin_width - 1)) / bin_width).max(1) as u32;
         if used < max_bin_particles {
             num_bins = 1;
@@ -2382,14 +2487,16 @@ impl ParticleSystem1D {
 
             for _ in 0..used {
                 let p = self.particles[pidx];
-                if p.ttl > 0 && p.x >= bin_start && p.x <= bin_end {
+                if p.ttl > 0 && in_bin_wrapped(p.x, bin_start, bin_end, span_x, wrap) {
                     let f = self.particle_flags[pidx];
                     if !f.outofbounds && f.collide {
                         if self.bin_indices.len() >= max_bin_particles {
                             next_frame_start_idx = pidx;
                             break;
                         }
-                        self.bin_indices.push(pidx as u16);
+                        if pidx <= u16::MAX as usize {
+                            self.bin_indices.push(pidx as u16);
+                        }
                     }
                 }
                 pidx += 1;
@@ -2406,7 +2513,8 @@ impl ParticleSystem1D {
                     if idx_i == idx_j {
                         continue;
                     }
-                    let dx = self.particles[idx_j].x.wrapping_sub(self.particles[idx_i].x);
+                    let raw_dx = self.particles[idx_j].x.wrapping_sub(self.particles[idx_i].x);
+                    let dx = if wrap { wrapped_delta(raw_dx, span_x) } else { raw_dx };
                     let dx_sq = (dx as i64 * dx as i64) as u64;
                     if dx_sq <= check_dist_sq {
                         self.collide_particles(idx_i, idx_j, dx, collision_distance, call);
@@ -2445,6 +2553,10 @@ impl ParticleSystem1D {
         let mut p2 = self.particles[part_idx2];
         let f1 = self.particle_flags[part_idx1];
         let f2 = self.particle_flags[part_idx2];
+
+        if f1.fixed && f2.fixed {
+            return;
+        }
 
         let dv = p2.vx as i32 - p1.vx as i32;
         let abs_dv = dv.abs() as u32;
@@ -2505,14 +2617,24 @@ impl ParticleSystem1D {
                 add_speed = -add_speed;
             }
             if abs_dv < 4 {
-                p1.vx = (p1.vx as i32 - add_speed).clamp(-127, 127) as i8;
-                p2.vx = (p2.vx as i32 + add_speed).clamp(-127, 127) as i8;
+                if !f1.fixed {
+                    p1.vx = (p1.vx as i32 - add_speed).clamp(-127, 127) as i8;
+                }
+                if !f2.fixed {
+                    p2.vx = (p2.vx as i32 + add_speed).clamp(-127, 127) as i8;
+                }
             }
-            let fairly_random = (dot_product & 0x01) != 0;
-            if fairly_random {
+            if f1.fixed {
+                p2.x = p2.x.saturating_add(push_amount);
+            } else if f2.fixed {
                 p1.x = p1.x.saturating_sub(push_amount);
             } else {
-                p2.x = p2.x.saturating_add(push_amount);
+                let fairly_random = (dot_product & 0x01) != 0;
+                if fairly_random {
+                    p1.x = p1.x.saturating_sub(push_amount);
+                } else {
+                    p2.x = p2.x.saturating_add(push_amount);
+                }
             }
         }
 

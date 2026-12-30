@@ -6,7 +6,7 @@
 
 use crate::fx_runtime::{
     adjust_color, b_of, beat88, beatsin8_t, color_add, color_blend, color_fade, cos8_t, cos_approx,
-    g_of, gamma32inv, gamma8, gamma8inv, hsv2rgb_spectrum, map_i64, perlin16_2d, perlin16_3d,
+    g_of, gamma8, gamma8inv, hsv2rgb_spectrum, map_i64, perlin16_2d, perlin16_3d,
     perlin8_2d, perlin8_3d, qsub8, r_of, rgb32, rgb_to_color, rgbw32, scale8, sin16_t, sin8_t,
     sin_approx, triwave16, w_of, Prng, FxDefaults, SegFxCtx, BLACK, BLUE, CYAN,
     FRAMETIME_FIXED, GREEN, RED, ULTRAWHITE, WHITE, YELLOW,
@@ -350,8 +350,8 @@ fn running(ctx: &mut SegFxCtx, mut color1: u32, color2: u32, theatre: bool) {
     let it = ctx.now_ms / cycle_time;
     let use_palette = color1 == ctx.segcolor(0);
     let wrap = ctx.palette_solid_wrap();
-    let aux0 = ctx.state.aux0 as i32;
     let w_i = width as i32;
+    let w2 = width << 1;
 
     for i in 0..len {
         let mut col = color2;
@@ -359,12 +359,13 @@ fn running(ctx: &mut SegFxCtx, mut color1: u32, color2: u32, theatre: bool) {
             color1 = ctx.color_from_palette_default(i as u16, true, wrap, 0);
         }
         if theatre {
-            if (i % width) == (ctx.state.aux0 as usize) {
+            if (i % width) == ((ctx.state.aux0 as usize) % width) {
                 col = color1;
             }
         } else {
-            let pos = (i % (width << 1)) as i32;
-            if pos < aux0 - w_i || (pos >= aux0 && pos < aux0 + w_i) {
+            let aux = ((ctx.state.aux0 as usize) % w2) as i32;
+            let pos = (i % w2) as i32;
+            if pos < aux - w_i || (pos >= aux && pos < aux + w_i) {
                 col = color1;
             }
         }
@@ -564,8 +565,7 @@ fn mode_colorful(ctx: &mut SegFxCtx) {
 /// 35 / server_id 258 — Traffic Light (`mode_traffic_light`)
 fn mode_traffic_light(ctx: &mut SegFxCtx) {
     let len = ctx.seg_len();
-    if len <= 1 {
-        ctx.fill(ctx.segcolor(0));
+    if len == 0 {
         return;
     }
     let wrap = ctx.palette_solid_wrap();
@@ -575,29 +575,54 @@ fn mode_traffic_light(ctx: &mut SegFxCtx) {
     }
     let mut mdelay: u32 = 500;
     let speed_inv = (255 - ctx.speed) as u32;
-    let mut i = 0;
-    while i + 2 < len {
+    if len <= 2 {
         match ctx.state.aux0 {
             0 => {
-                ctx.set_pixel_color(i, 0x00FF_0000);
+                ctx.set_pixel_color(0, 0x00FF_0000);
                 mdelay = 150 + 100 * speed_inv;
             }
             1 => {
-                ctx.set_pixel_color(i, 0x00FF_0000);
+                ctx.set_pixel_color(0, 0x00FF_0000);
+                if len == 2 {
+                    ctx.set_pixel_color(1, 0x00EE_CC00);
+                }
                 mdelay = 150 + 20 * speed_inv;
-                ctx.set_pixel_color(i + 1, 0x00EE_CC00);
             }
             2 => {
-                ctx.set_pixel_color(i + 2, 0x0000_FF00);
+                ctx.set_pixel_color(len - 1, 0x0000_FF00);
                 mdelay = 150 + 100 * speed_inv;
             }
             3 => {
-                ctx.set_pixel_color(i + 1, gamma32inv(0x00EE_CC00));
+                ctx.set_pixel_color(len - 1, 0x00EE_CC00);
                 mdelay = 150 + 20 * speed_inv;
             }
             _ => {}
         }
-        i += 3;
+    } else {
+        let mut i = 0;
+        while i + 2 < len {
+            match ctx.state.aux0 {
+                0 => {
+                    ctx.set_pixel_color(i, 0x00FF_0000);
+                    mdelay = 150 + 100 * speed_inv;
+                }
+                1 => {
+                    ctx.set_pixel_color(i, 0x00FF_0000);
+                    mdelay = 150 + 20 * speed_inv;
+                    ctx.set_pixel_color(i + 1, 0x00EE_CC00);
+                }
+                2 => {
+                    ctx.set_pixel_color(i + 2, 0x0000_FF00);
+                    mdelay = 150 + 100 * speed_inv;
+                }
+                3 => {
+                    ctx.set_pixel_color(i + 1, 0x00EE_CC00);
+                    mdelay = 150 + 20 * speed_inv;
+                }
+                _ => {}
+            }
+            i += 3;
+        }
     }
     if ctx.now_ms.wrapping_sub(ctx.state.step) > mdelay {
         ctx.state.aux0 = ctx.state.aux0.wrapping_add(1);
@@ -650,7 +675,8 @@ fn mode_aurora(ctx: &mut SegFxCtx) {
     let wave_count = map_i64(ctx.intensity as i64, 0, 255, 2, W_MAX_COUNT as i64)
         .clamp(2, W_MAX_COUNT as i64) as usize;
     ctx.state.aux1 = wave_count as u16;
-    if !ctx.state.allocate_data(wave_count * WAVE_BYTES) {
+    let needed = W_MAX_COUNT * WAVE_BYTES;
+    if !ctx.state.allocate_data(needed) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
@@ -833,7 +859,6 @@ fn mode_larson_scanner(ctx: &mut SegFxCtx, force_dual: bool) {
     }
     let check1 = force_dual || ctx.o1;
     let speed = (FRAMETIME_FIXED as i64 * map_i64(ctx.speed as i64, 0, 255, 96, 2)).max(1) as u32;
-    let pixels = (len as u32) / speed;
 
     ctx.fade_out(255 - ctx.intensity);
     let delay = (ctx.c1 as u32) * 25;
@@ -848,17 +873,15 @@ fn mode_larson_scanner(ctx: &mut SegFxCtx, force_dual: bool) {
         return;
     }
 
-    let mut index = (ctx.state.aux1 as u32).saturating_add(pixels);
-    if pixels == 0 {
-        let frames = speed / (len as u32);
-        let cur_step = ctx.state.step;
-        ctx.state.step = cur_step.wrapping_add(1);
-        if cur_step < frames {
-            return;
-        }
-        ctx.state.step = 0;
-        index = index.saturating_add(1);
+    let dt_ms = ctx.frametime_ms.max(1) as u64;
+    let accum = (ctx.state.step as u64).saturating_add((len as u64).saturating_mul(dt_ms));
+    let advance = (accum / speed as u64) as u32;
+    ctx.state.step = (accum % speed as u64) as u32;
+    if advance == 0 {
+        return;
     }
+
+    let index = (ctx.state.aux1 as u32).saturating_add(advance);
 
     if index > len as u32 {
         ctx.state.aux0 = if ctx.state.aux0 == 0 { 1 } else { 0 };
@@ -896,6 +919,7 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
     // 0..4   pos: f32
     // 4..8   speed: f32
     // 8      col: u8
+    // 9      phase: u8 (0 = spawn, 1 = wait, 2 = falling, 3 = clearing)
     // 10..12 brick: u16
     // 12..14 stack: u16
     // 16..20 step: u32
@@ -912,19 +936,21 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
     let mut pos = rd_f32(&ctx.state.data, 0);
     let mut speed_f = rd_f32(&ctx.state.data, 4);
     let mut col_idx = ctx.state.data[8];
+    let mut phase = ctx.state.data[9];
     let mut brick = rd_u16(&ctx.state.data, 10);
     let mut stack = rd_u16(&ctx.state.data, 12);
     let mut step = rd_u32(&ctx.state.data, 16);
 
     if ctx.state.call == 0 {
         stack = 0;
+        phase = 3;
         step = ctx.now_ms.wrapping_add(2000);
         if ctx.o1 {
             col_idx = 0;
         }
     }
 
-    if step == 0 {
+    if phase == 0 {
         let spd_in = if ctx.speed != 0 {
             ctx.speed as i64
         } else {
@@ -936,7 +962,7 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
         if !ctx.o1 {
             col_idx = ctx.state.hw_random8_lim(15) << 4;
         }
-        step = 1;
+        phase = 1;
         let base_brick = if ctx.intensity != 0 {
             ((ctx.intensity >> 5) + 1) as u32
         } else {
@@ -945,12 +971,12 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
         brick = (base_brick * (1 + (len as u32 >> 6))).min(u16::MAX as u32) as u16;
     }
 
-    if step == 1 && (ctx.state.hw_random8() >> 6) != 0 {
-        step = 2;
+    if phase == 1 && (ctx.state.hw_random8() >> 6) != 0 {
+        phase = 2;
     }
 
     let bg = ctx.segcolor(1);
-    if step == 2 {
+    if phase == 2 {
         if pos > stack as f32 {
             pos -= speed_f;
             if pos < stack as f32 {
@@ -963,15 +989,16 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
                 ctx.set_pixel_color(i, if i < brick_end { brick_col } else { bg });
             }
         } else {
-            step = 0;
+            phase = 0;
             stack = stack.saturating_add(brick);
             if stack as usize >= len {
+                phase = 3;
                 step = ctx.now_ms.wrapping_add(2000);
             }
         }
     }
 
-    if step > 2 {
+    if phase == 3 {
         brick = 0;
         let remaining = step.wrapping_sub(ctx.now_ms);
         if remaining > 0 && remaining <= 2000 {
@@ -980,6 +1007,7 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
             }
         } else {
             stack = 0;
+            phase = 0;
             step = 0;
             if ctx.o1 {
                 col_idx = col_idx.wrapping_add(8);
@@ -991,6 +1019,7 @@ fn mode_tetrix(ctx: &mut SegFxCtx) {
     wr_f32(d, 0, pos);
     wr_f32(d, 4, speed_f);
     d[8] = col_idx;
+    d[9] = phase;
     wr_u16(d, 10, brick);
     wr_u16(d, 12, stack);
     wr_u32(d, 16, step);
@@ -1185,9 +1214,12 @@ fn mode_fairy(ctx: &mut SegFxCtx) {
     if ctx.intensity == 0 {
         return;
     }
+    const MAX_FAIRY_DATA: usize = 16_384;
     let flasher_distance = (((255 - ctx.intensity) as usize) / 28) + 1;
-    let num_flashers = (len / flasher_distance) + 1;
-    if !ctx.state.allocate_data(num_flashers * FLASHER_BYTES) {
+    let max_flashers = (MAX_FAIRY_DATA / FLASHER_BYTES).max(1);
+    let num_flashers = ((len / flasher_distance) + 1).min(max_flashers);
+    let needed = num_flashers * FLASHER_BYTES;
+    if !ctx.state.allocate_data(needed) {
         return;
     }
 
@@ -1549,10 +1581,12 @@ fn mode_icu(ctx: &mut SegFxCtx) {
         return;
     }
     let now16 = ctx.now_ms as u16;
-    let mut dest = ctx.state.aux1 as usize;
     let space = (ctx.intensity as usize >> 3) + 2;
     let eye_gap = len / space;
     let max_dest = len.saturating_sub(eye_gap).max(1);
+    let max_idx = max_dest.saturating_sub(1);
+    let mut dest = (ctx.state.aux1 as usize).min(max_idx);
+    ctx.state.aux0 = ctx.state.aux0.min(max_idx as u16);
     let mut state = ctx.state.step >> 16;
     let mut next_update = if ctx.state.call == 0 {
         now16
@@ -1569,9 +1603,9 @@ fn mode_icu(ctx: &mut SegFxCtx) {
         ctx.set_pixel_color(dest, col);
         ctx.set_pixel_color(dest + eye_gap, col);
         if state == 3 {
-            if ctx.state.aux0 > ctx.state.aux1 {
-                dest = dest.saturating_add(1);
-            } else if ctx.state.aux0 < ctx.state.aux1 {
+            if ctx.state.aux0 as usize > dest {
+                dest = dest.saturating_add(1).min(max_idx);
+            } else if (ctx.state.aux0 as usize) < dest {
                 dest = dest.saturating_sub(1);
             }
             ctx.set_pixel_color(dest, col);
@@ -1841,8 +1875,9 @@ fn mode_fillnoise8(ctx: &mut SegFxCtx) {
         ctx.state.step = ctx.state.hw_random();
     }
     let wrap = ctx.palette_solid_wrap();
+    const NOISE_SCALE: usize = 30;
     for i in 0..len {
-        let x = (i.wrapping_mul(len)) as u16;
+        let x = (i.wrapping_mul(NOISE_SCALE)) as u16;
         let y = (ctx.state.step as u16).wrapping_add(x);
         let index = perlin8_2d(x, y) as u16;
         let col = ctx.color_from_palette_default(index, false, wrap, 0);
@@ -1948,7 +1983,7 @@ fn mode_copy_segment(ctx: &mut SegFxCtx) {
             for x in 0..w {
                 let (sx, sy) = if ctx.o1 { (y, x) } else { (x, y) };
                 let off = sy.saturating_mul(w).saturating_add(sx);
-                let raw = if off < src_len {
+                let raw = if sx < w && sy < h && off < src_len {
                     ctx.all_logical_prev
                         .get(src_start.saturating_add(off))
                         .copied()
@@ -2033,7 +2068,7 @@ fn mode_halloween_eyes(ctx: &mut SegFxCtx) {
         start_pos = ctx.state.hw_random16_lim(max_start);
         color_idx = ctx.state.hw_random8();
         if is_matrix {
-            row_y = ctx.state.hw_random16_lim((ctx.height.saturating_sub(1)) as u16);
+            row_y = ctx.state.hw_random16_lim((ctx.height.min(u16::MAX as usize)) as u16);
         }
         duration = 128 + ctx.state.hw_random16_lim((ix * 64).min(u16::MAX as u32) as u16) as u32;
         start_time = ctx.now_ms;
@@ -2074,12 +2109,12 @@ fn mode_halloween_eyes(ctx: &mut SegFxCtx) {
             state = EYE_ON;
         }
     } else if state == EYE_INIT_OFF {
-        let base = spd * 128;
+        let base = (spd * 128).max(128);
         duration = base + ctx.state.hw_random16_lim(base.min(u16::MAX as u32) as u16) as u32;
         state = EYE_OFF;
         duration = duration.min(2 * base);
     } else if state == EYE_OFF {
-        let base = spd * 128;
+        let base = (spd * 128).max(128);
         duration = duration.min(2 * base);
     } else {
         state = EYE_INIT_ON;
@@ -2215,12 +2250,13 @@ fn mode_starburst(ctx: &mut SegFxCtx) {
     }
     let max_stars = (max_data / STAR_BYTES).max(1);
     let num_stars = (1 + (len >> 3)).min(max_stars);
-    if !ctx.state.allocate_data(num_stars * STAR_BYTES) {
+    let needed = num_stars * STAR_BYTES;
+    if !ctx.state.allocate_data(needed) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
 
-    let it = ctx.now_ms;
+    let it = ctx.now_ms.max(1);
     const MAX_SPEED: f32 = 375.0;
     const PARTICLE_IGNITION: f32 = 250.0;
     const PARTICLE_FADE_TIME: f32 = 1500.0;
@@ -2272,7 +2308,7 @@ fn mode_starburst(ctx: &mut SegFxCtx) {
             for i in 0..STARBURST_MAX_FRAG {
                 let fo = base + 20 + i * 4;
                 let mut frag = rd_f32(&ctx.state.data, fo);
-                if frag > 0.0 {
+                if frag >= 0.0 {
                     let var = (i >> 1) as f32;
                     frag += vel * dt * (var / 3.0);
                     wr_f32(&mut ctx.state.data, fo, frag);
@@ -2308,7 +2344,7 @@ fn mode_starburst(ctx: &mut SegFxCtx) {
             let mirrored = (index & 1) != 0;
             let i = index >> 1;
             let frag = rd_f32(&ctx.state.data, base + 20 + i * 4);
-            if frag > 0.0 {
+            if frag >= 0.0 {
                 let mut loc = frag;
                 if mirrored {
                     loc -= (loc - pos) * 2.0;
@@ -2388,7 +2424,7 @@ fn mode_exploding_fireworks(ctx: &mut SegFxCtx) {
             } else {
                 0.0
             };
-            let peak_h = (((75u32 + ctx.state.hw_random8_lim(180) as u32) * (rows as u32 - 1)) >> 8) as f32;
+            let peak_h = ((((75u32 + ctx.state.hw_random8_lim(180) as u32) * (rows as u32 - 1)) >> 8) as f32).max(1.0);
             let vel = (-2.0 * gravity * peak_h).max(0.0).sqrt();
             let vel_x = if is_matrix {
                 (ctx.state.hw_random8_lim(9) as i32 - 4) as f32 / 64.0
@@ -2586,7 +2622,7 @@ fn mode_popcorn(ctx: &mut SegFxCtx) {
             vel += gravity;
         } else if ctx.state.hw_random8() < 2 {
             pos = 0.01;
-            let peak_h = (((128u32 + ctx.state.hw_random8_lim(128) as u32) * (len as u32 - 1)) >> 8) as f32;
+            let peak_h = ((((128u32 + ctx.state.hw_random8_lim(128) as u32) * (len as u32 - 1)) >> 8) as f32).max(1.0);
             vel = (-2.0 * gravity * peak_h).max(0.0).sqrt();
             if ctx.palette_id != 0 {
                 col_idx = ctx.state.hw_random8();
@@ -3020,7 +3056,7 @@ fn mode_pacman(ctx: &mut SegFxCtx) {
         wr_i32(d, (num_ghosts + 1) * CHAR_BYTES, len as i32 - 1);
     }
 
-    if ctx.now_ms > ctx.state.step {
+    if (ctx.now_ms.wrapping_sub(ctx.state.step) as i32) > 0 {
         ctx.state.step = ctx.now_ms;
         ctx.state.aux1 = ctx.state.aux1.wrapping_add(1);
     }
@@ -3157,7 +3193,11 @@ fn mode_gravcenter(ctx: &mut SegFxCtx) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
-    let mut top_led = rd_i32(&ctx.state.data, 0);
+    let mut top_led = if ctx.state.call == 0 {
+        -1
+    } else {
+        rd_i32(&ctx.state.data, 0)
+    };
     let mut grav_counter = rd_i32(&ctx.state.data, 4);
 
     let (volume_smth, _, _, _) = ctx.audio_data();
@@ -3170,14 +3210,14 @@ fn mode_gravcenter(ctx: &mut SegFxCtx) {
     let gravity = (8 - (ctx.speed as i32 / 32)).max(1);
     if tempsamp >= top_led + 1 {
         top_led = tempsamp - 1;
-    } else if grav_counter % gravity == 0 {
+    } else if grav_counter % gravity == 0 && top_led >= 0 {
         top_led -= 1;
     }
 
     let wrap = ctx.palette_solid_wrap();
     let half = (len / 2) as i32;
     let bg = ctx.segcolor(1);
-    let blend_amt = (segment_sample_avg * 8.0) as i32 as u8;
+    let blend_amt = (segment_sample_avg * 8.0).clamp(0.0, 255.0) as u8;
     let now_u16 = ctx.now_ms as u16;
 
     for i in 0..tempsamp {
@@ -3207,11 +3247,12 @@ fn mode_shimmer(ctx: &mut SegFxCtx) {
     if len == 0 {
         return;
     }
-    if !ctx.state.allocate_data(4) {
+    if !ctx.state.allocate_data(8) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
     let mut last_time = rd_u32(&ctx.state.data, 0);
+    let mut step_rem = rd_u32(&ctx.state.data, 4);
     let radius = (((ctx.c1 as u64 * len as u64) >> 7) + 1) as i64;
     let traversal_distance = (len as i64 + 2 * radius) << 8;
     let traversal_time = 200u64 + (255 - ctx.speed) as u64 * 80;
@@ -3223,11 +3264,12 @@ fn mode_shimmer(ctx: &mut SegFxCtx) {
         position = -(radius << 8);
         ctx.state.aux0 = 0;
         last_time = ctx.now_ms;
+        step_rem = 0;
         ctx.state.aux1 = input_state;
     }
 
     if ctx.speed != 0 {
-        let delta_time = ctx.now_ms.wrapping_sub(last_time) & 0x7F;
+        let delta_time = ctx.now_ms.wrapping_sub(last_time).min(0x7F);
         last_time = ctx.now_ms;
         if ctx.state.aux0 > 0 {
             ctx.state.aux0 = if ctx.state.aux0 as u32 > delta_time {
@@ -3236,7 +3278,9 @@ fn mode_shimmer(ctx: &mut SegFxCtx) {
                 0
             };
         } else {
-            let step = 1i64 + (((speed * delta_time as u64) >> 5) as i64);
+            let acc = step_rem.saturating_add((speed * delta_time as u64).min(u32::MAX as u64) as u32);
+            let step = (acc >> 5) as i64;
+            step_rem = acc & 0x1F;
             position += step;
             let end_pos = (len as i64 + radius) << 8;
             if position > end_pos {
@@ -3246,6 +3290,7 @@ fn mode_shimmer(ctx: &mut SegFxCtx) {
                 }
                 ctx.state.aux0 = pause.min(u16::MAX as u32) as u16;
                 position = -(radius << 8);
+                step_rem = 0;
             }
             ctx.state.step = position as i32 as u32;
         }
@@ -3256,6 +3301,7 @@ fn mode_shimmer(ctx: &mut SegFxCtx) {
         position = (len as i64) << 7;
     }
     wr_u32(&mut ctx.state.data, 0, last_time);
+    wr_u32(&mut ctx.state.data, 4, step_rem);
 
     let bg = ctx.segcolor(1);
     let radius_sub = (radius << 8) as u64;
@@ -3327,10 +3373,10 @@ fn mode_2d_game_of_life(ctx: &mut SegFxCtx) {
         glider_length = (((cols * rows) / a.max(1)) << 2).min(u16::MAX as usize) as u16;
     }
 
-    if (ctx.now_ms as i64 - ctx.state.step as i64).abs() > 2000 {
-        ctx.state.step = 0;
+    if (ctx.now_ms.wrapping_sub(ctx.state.step) as i32).unsigned_abs() > 2000 {
+        ctx.state.step = ctx.now_ms;
     }
-    let mut paused = ctx.state.step > ctx.now_ms;
+    let mut paused = (ctx.state.step.wrapping_sub(ctx.now_ms) as i32) > 0;
 
     if (!paused && generation == 0) || setup {
         ctx.state.step = ctx.now_ms.wrapping_add(1280);
@@ -3510,7 +3556,7 @@ fn mode_2d_game_of_life(ctx: &mut SegFxCtx) {
 
     if repeating_osc || repeating_ship || empty_grid {
         ctx.state.aux0 = 0;
-        ctx.state.step = ctx.state.step.wrapping_add(1024);
+        ctx.state.step = ctx.now_ms.wrapping_add(1024);
     } else {
         ctx.state.aux0 = generation.wrapping_add(1);
         ctx.state.step = ctx.now_ms;
@@ -3839,7 +3885,7 @@ HVF L PJBXCYZQ  \
         let mut words: u8 = 1;
 
         for b in text.bytes() {
-            if (m_len as usize) > MORSE_MAX_LEN - 24 {
+            if (m_len as usize) > MORSE_MAX_LEN - 64 {
                 break;
             }
             let ch = b.to_ascii_uppercase();
@@ -3947,13 +3993,22 @@ fn mode_xmas_twinkle(ctx: &mut SegFxCtx) {
     if len == 0 {
         return;
     }
-    let num_lights = ((len * ctx.intensity as usize) / 255).max(1);
-    if !ctx.state.allocate_data(num_lights * LIGHT_BYTES) {
+    const MAX_TWINKLE_DATA: usize = 16_384;
+    let max_lights = (MAX_TWINKLE_DATA / LIGHT_BYTES).max(1);
+    let num_lights = ((len * ctx.intensity as usize) / 255).clamp(1, max_lights);
+    let needed = num_lights * LIGHT_BYTES;
+    let reallocated = ctx.state.data.len() != needed;
+    if !ctx.state.allocate_data(needed) {
         ctx.fill(ctx.segcolor(0));
         return;
     }
 
-    let init = ctx.state.call == 0 || ctx.state.aux0 as usize != num_lights;
+    let init = ctx.state.call == 0 || reallocated;
+    let prev_lights = if init {
+        0
+    } else {
+        ctx.state.aux0 as usize
+    };
     let speed_changed = ctx.state.aux1 != ctx.speed as u16;
     let mut interval = ctx.now_ms.wrapping_sub(ctx.state.step);
     if init || interval > 1500 {
@@ -4007,10 +4062,11 @@ fn mode_xmas_twinkle(ctx: &mut SegFxCtx) {
         let mut is_on = (packed & 0x01) != 0;
         let mut cycle_q = packed >> 1;
 
-        if init || speed_changed {
+        let init_light = init || i >= prev_lights;
+        if init_light || speed_changed {
             cycle_q = roll_cycle(ctx);
         }
-        if init {
+        if init_light {
             color_idx = ctx.state.hw_random8();
             is_on = false;
             next_event = ctx

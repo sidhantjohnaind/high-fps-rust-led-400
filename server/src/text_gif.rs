@@ -1,5 +1,10 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
+
+thread_local! {
+    static TEXT_CHARS_CACHE: RefCell<(String, Vec<char>)> = const { RefCell::new((String::new(), Vec::new())) };
+}
 
 /// Compact 5x7 column-major bitmap glyphs for printable ASCII characters.
 fn builtin_glyph(ch: char) -> [u8; 5] {
@@ -96,6 +101,40 @@ impl Default for GifAnimation {
 }
 
 impl TextMediaState {
+    pub fn render_text_pixel_cached(
+        &self,
+        chars: &[char],
+        mx: usize,
+        my: usize,
+        frame_idx: u64,
+        speed: u8,
+        fg: [u8; 3],
+        bg: [u8; 3],
+    ) -> [u8; 3] {
+        if chars.is_empty() || my >= 7 {
+            return bg;
+        }
+        let scroll = ((frame_idx.saturating_mul(speed.max(1) as u64)) >> 7) as usize;
+        let total_cols = chars.len().saturating_mul(6);
+        let col_pos = mx.saturating_add(scroll) % total_cols.max(1);
+        let col_in_char = col_pos % 6;
+        if col_in_char == 5 {
+            return bg;
+        }
+        let char_idx = col_pos / 6;
+        if let Some(&ch) = chars.get(char_idx) {
+            let glyph = self
+                .custom_font
+                .get(&ch)
+                .copied()
+                .unwrap_or_else(|| builtin_glyph(ch));
+            if (glyph[col_in_char] >> my) & 1 == 1 {
+                return fg;
+            }
+        }
+        bg
+    }
+
     pub fn render_text_pixel(
         &self,
         mx: usize,
@@ -108,18 +147,38 @@ impl TextMediaState {
         if self.text.is_empty() || my >= 7 {
             return bg;
         }
-        let total_cols = self.text.chars().count() * 6;
-        let scroll = ((frame_idx * speed.max(1) as u64) >> 7) as usize;
-        let col_pos = (mx + scroll) % total_cols.max(1);
-        let char_idx = col_pos / 6;
-        let col_in_char = col_pos % 6;
-        if col_in_char == 5 {
-            return bg;
-        }
-        let ch_opt = if self.text.is_ascii() {
-            self.text.as_bytes().get(char_idx).map(|&b| b as char)
+        let scroll = ((frame_idx.saturating_mul(speed.max(1) as u64)) >> 7) as usize;
+        let (col_in_char, ch_opt) = if self.text.is_ascii() {
+            let total_cols = self.text.len().saturating_mul(6);
+            let col_pos = mx.saturating_add(scroll) % total_cols.max(1);
+            let col_in_char = col_pos % 6;
+            if col_in_char == 5 {
+                return bg;
+            }
+            let char_idx = col_pos / 6;
+            (col_in_char, self.text.as_bytes().get(char_idx).map(|&b| b as char))
         } else {
-            self.text.chars().nth(char_idx)
+            let mut res = None;
+            TEXT_CHARS_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.0 != self.text {
+                    cache.0.clear();
+                    cache.0.push_str(&self.text);
+                    cache.1.clear();
+                    cache.1.extend(self.text.chars());
+                }
+                let total_cols = cache.1.len().saturating_mul(6);
+                let col_pos = mx.saturating_add(scroll) % total_cols.max(1);
+                let col_in_char = col_pos % 6;
+                if col_in_char != 5 {
+                    let char_idx = col_pos / 6;
+                    res = Some((col_in_char, cache.1.get(char_idx).copied()));
+                }
+            });
+            match res {
+                Some(v) => v,
+                None => return bg,
+            }
         };
         if let Some(ch) = ch_opt {
             let glyph = self
@@ -155,8 +214,11 @@ impl TextMediaState {
         let g_idx = ((frame_idx / frames_per_gif) as usize) % self.gif.frames.len();
         let gx = mx % self.gif.width;
         let gy = my % self.gif.height;
+        let Some(idx) = gy.checked_mul(self.gif.width).and_then(|r| r.checked_add(gx)) else {
+            return [0, 0, 0];
+        };
         self.gif.frames[g_idx]
-            .get(gy * self.gif.width + gx)
+            .get(idx)
             .copied()
             .unwrap_or([0, 0, 0])
     }

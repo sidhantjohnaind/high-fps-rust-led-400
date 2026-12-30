@@ -30,6 +30,7 @@ void transpose_bitplanes_rgb_snap(const uint8_t *rgb, uint32_t *dst_planes,
             uint16_t ch_leds = pin_lengths[ch];
             if (ch_leds == 0) continue;
             if (ch_leds > MAX_LEDS_PER_CH) ch_leds = MAX_LEDS_PER_CH;
+            if (ch_leds > max_l) ch_leds = max_l;
             if (led_offset >= MAX_FRAME_LEDS) break;
             if (led_offset + ch_leds > MAX_FRAME_LEDS) {
                 ch_leds = (uint16_t)(MAX_FRAME_LEDS - led_offset);

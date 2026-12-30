@@ -406,6 +406,7 @@ pub struct Particle {
 pub struct ParticlePool {
     pub particles: [Particle; 128],
     pub rng_state: u32,
+    pub last_step_ms: Option<u32>,
 }
 
 impl Default for ParticlePool {
@@ -413,12 +414,16 @@ impl Default for ParticlePool {
         Self {
             particles: [Particle::default(); 128],
             rng_state: 0x1234_5678,
+            last_step_ms: None,
         }
     }
 }
 
 fn next_rand_u32(state: &mut u32) -> u32 {
     let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9;
+    }
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
@@ -427,7 +432,7 @@ fn next_rand_u32(state: &mut u32) -> u32 {
 }
 
 impl ParticlePool {
-    pub fn step(&mut self, len: usize, mode: u8, speed: u8, palette: &Palette, out: &mut [[u8; 3]]) {
+    fn step_physics(&mut self, len: usize, mode: u8, speed: u8, palette: &Palette) {
         if len == 0 {
             return;
         }
@@ -466,6 +471,13 @@ impl ParticlePool {
             p.life -= dt * 0.8;
             if p.life <= 0.0 || p.pos < 0.0 || p.pos >= len as f32 {
                 p.active = false;
+            }
+        }
+    }
+
+    fn draw(&self, out: &mut [[u8; 3]]) {
+        for p in self.particles.iter() {
+            if !p.active {
                 continue;
             }
             let idx = p.pos as usize;
@@ -479,11 +491,63 @@ impl ParticlePool {
             }
         }
     }
+
+    pub fn step(&mut self, len: usize, mode: u8, speed: u8, palette: &Palette, out: &mut [[u8; 3]]) {
+        self.step_physics(len, mode, speed, palette);
+        self.draw(out);
+    }
+
+    /// Fixed-timestep particle step keyed to wall-clock `now_ms`, advancing at
+    /// `FRAMETIME_FIXED` regardless of render FPS (60 Hz vs 400 Hz vs 600 Hz).
+    pub fn step_at_ms(
+        &mut self,
+        now_ms: u32,
+        len: usize,
+        mode: u8,
+        speed: u8,
+        palette: &Palette,
+        out: &mut [[u8; 3]],
+    ) {
+        if len == 0 {
+            return;
+        }
+        let step_ms = crate::fx_runtime::FRAMETIME_FIXED;
+        match self.last_step_ms {
+            None => {
+                self.last_step_ms = Some(now_ms);
+                self.step_physics(len, mode, speed, palette);
+            }
+            Some(last) => {
+                let elapsed = now_ms.wrapping_sub(last);
+                if elapsed > 250 {
+                    // Resync cleanly after mute/pause/stall instead of bursting.
+                    self.last_step_ms = Some(now_ms);
+                    self.step_physics(len, mode, speed, palette);
+                } else if elapsed >= step_ms {
+                    let steps = (elapsed / step_ms).min(6);
+                    self.last_step_ms = Some(last.wrapping_add(steps.wrapping_mul(step_ms)));
+                    for _ in 0..steps {
+                        self.step_physics(len, mode, speed, palette);
+                    }
+                }
+            }
+        }
+        self.draw(out);
+    }
 }
 
 #[inline(always)]
-fn render_2d_fire(mx: usize, my: usize, tick: u64, ix: u8, palette: &Palette) -> [u8; 3] {
-    let y_up = 43usize.saturating_sub(my.min(43));
+fn render_2d_fire(
+    mx: usize,
+    my: usize,
+    mh: usize,
+    tick: u64,
+    ix: u8,
+    palette: &Palette,
+) -> [u8; 3] {
+    let h = mh.max(1);
+    let max_y = h - 1;
+    let y_up = max_y.saturating_sub(my.min(max_y));
     let t1 = (tick >> 1) as usize;
     let t2 = (tick.wrapping_mul(3) >> 2) as usize;
     let sway = fast_sin8(my.wrapping_add(t1).wrapping_mul(9) as u8) as usize >> 2;
@@ -495,7 +559,7 @@ fn render_2d_fire(mx: usize, my: usize, tick: u64, ix: u8, palette: &Palette) ->
     ) & 0x3F) as usize;
     let turb = ((w1 + w2) >> 2) + (spark >> 1);
     let cool_rate = (260usize.saturating_sub(ix as usize >> 1)).max(120);
-    let cooling = (y_up * cool_rate) / 44;
+    let cooling = (y_up * cool_rate) / h;
     let heat = (140 + turb).saturating_sub(cooling).min(255) as u8;
     palette.sample(heat)
 }
@@ -514,7 +578,46 @@ pub fn render_effect_pixel(
     matrix: Option<(usize, usize)>,
     audio: &AudioFrame,
 ) -> [u8; 3] {
+    render_effect_pixel_dims(
+        effect_id,
+        idx,
+        seg_len,
+        frame_idx,
+        speed,
+        intensity,
+        primary,
+        secondary,
+        palette,
+        matrix,
+        (50, 44),
+        audio,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_effect_pixel_dims(
+    effect_id: usize,
+    idx: usize,
+    seg_len: usize,
+    frame_idx: u64,
+    speed: u8,
+    intensity: u8,
+    primary: [u8; 3],
+    secondary: [u8; 3],
+    palette: &Palette,
+    matrix: Option<(usize, usize)>,
+    matrix_dims: (usize, usize),
+    audio: &AudioFrame,
+) -> [u8; 3] {
     let len = seg_len.max(1);
+    let mw = matrix_dims.0.max(1);
+    let mh = matrix_dims.1.max(1);
+    let max_x = mw - 1;
+    let max_y = mh - 1;
+    let cx = mw / 2;
+    let cy = mh / 2;
+    let cx_i = cx as i32;
+    let cy_i = cy as i32;
     let spd = speed.max(1) as u64;
     // Normalized ~50 Hz base at 400 FPS & speed=128 (400 * 128 / 1024 = 50 ticks/sec)
     // Keeps animations natural instead of 16x too fast at 400 FPS.
@@ -763,7 +866,7 @@ pub fn render_effect_pixel(
             // Meteor (smooth paced head + subtle sparkle tail)
             let fg = if palette.id > 0 { palette.sample(pos8) } else { primary };
             let head = (tick as usize) % len;
-            let diff = (head + len - idx) % len;
+            let diff = (head + len - (idx % len)) % len;
             if diff < 16 {
                 let f = ((16 - diff) * 255 / 16) as u8;
                 let spark = if diff > 2 && (hash_u32(idx as u32 ^ ((tick >> 2) as u32)) & 3) == 0 { f / 2 } else { f };
@@ -776,7 +879,7 @@ pub fn render_effect_pixel(
             // Comet (smooth paced fading tail)
             let fg = if palette.id > 0 { palette.sample(pos8) } else { primary };
             let head = (tick as usize) % len;
-            let diff = (head + len - idx) % len;
+            let diff = (head + len - (idx % len)) % len;
             if diff < 14 {
                 let f = ((14 - diff) * 255 / 14) as u8;
                 lerp_rgb([0, 0, 0], fg, f)
@@ -818,7 +921,7 @@ pub fn render_effect_pixel(
         }
         42 => {
             // 2D Matrix Rain
-            let (mx, my) = matrix.unwrap_or((idx % 32, idx / 32));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let phase = (mx.wrapping_mul(7) + my + (tick as usize)) % 24;
             if phase == 0 {
                 [200, 255, 200]
@@ -920,27 +1023,27 @@ pub fn render_effect_pixel(
         }
         60 => {
             // Noise 2D
-            let (mx, my) = matrix.unwrap_or((idx % 32, idx / 32));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let n = hash_u32(((mx / 2) as u32).wrapping_mul(37).wrapping_add(((my / 2) as u32).wrapping_mul(91)).wrapping_add((tick >> 2) as u32));
             palette.sample((n & 0xFF) as u8)
         }
         61 => {
             // 2D Fire
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
-            render_2d_fire(mx, my, tick, intensity, palette)
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            render_2d_fire(mx, my, mh, tick, intensity, palette)
         }
         62 => {
             // 2D Ripple
-            let (mx, my) = matrix.unwrap_or((idx % 32, idx / 32));
-            let dist = ((mx.abs_diff(16) + my.abs_diff(16)) * 12) as u8;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let dist = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 12) as u8;
             let v = fast_sin8(dist.wrapping_sub((tick << 2) as u8));
             palette.sample(v)
         }
         63 => {
             // 2D Lissajous
-            let (mx, my) = matrix.unwrap_or((idx % 32, idx / 32));
-            let lx = (fast_sin8((tick >> 1) as u8) as usize * 32) / 255;
-            let ly = (fast_sin8(((tick >> 1) as u8).wrapping_mul(2).wrapping_add(64)) as usize * 32) / 255;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let lx = (fast_sin8((tick >> 1) as u8) as usize * max_x) / 255;
+            let ly = (fast_sin8(((tick >> 1) as u8).wrapping_mul(2).wrapping_add(64)) as usize * max_y) / 255;
             if mx.abs_diff(lx) < 2 && my.abs_diff(ly) < 2 {
                 primary
             } else {
@@ -950,7 +1053,7 @@ pub fn render_effect_pixel(
         64 => {
             // Audio VU Meter
             let level = (audio.volume_smth as usize * len) / 255;
-            if idx <= level {
+            if idx < level {
                 palette.sample(pos8)
             } else {
                 [0, 0, 0]
@@ -972,7 +1075,7 @@ pub fn render_effect_pixel(
             let half = (len / 2).max(1);
             let dist = idx.abs_diff(half);
             let reach = (audio.volume_smth as usize * half) / 255;
-            if dist <= reach {
+            if dist < reach {
                 palette.sample(((dist * 255) / half) as u8)
             } else {
                 [0, 0, 0]
@@ -986,17 +1089,17 @@ pub fn render_effect_pixel(
         }
         69 => {
             // Audio 2D Waterfall
-            let (mx, my) = matrix.unwrap_or((idx % 16, idx / 16));
-            let bin = mx % 16;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let bin = ((mx * 16) / mw).min(15);
             let amp = audio.fft_bins[bin];
-            let faded = amp.saturating_sub(my.saturating_mul(6).min(255) as u8);
+            let faded = amp.saturating_sub(((my * 255) / mh).min(255) as u8);
             palette.sample(faded)
         }
         70 => {
             // Audio Bass Fire
             let bass = ((audio.fft_bins[0] as u16 + audio.fft_bins[1] as u16) >> 1) as u8;
             let reach = (bass as usize * len) / 255;
-            if idx <= reach {
+            if idx < reach {
                 let heat = 255u8.saturating_sub(((idx * 255) / reach.max(1)) as u8);
                 palette.sample(heat)
             } else {
@@ -1027,7 +1130,7 @@ pub fn render_effect_pixel(
         74 => {
             // Meteor Smooth (smooth sinusoidal comet tail)
             let head = (tick as usize * 2) % len;
-            let diff = (head + len - idx) % len;
+            let diff = (head + len - (idx % len)) % len;
             if diff < 20 {
                 let f = fast_sin8((((20 - diff) * 127) / 20) as u8);
                 lerp_rgb([0, 0, 0], if palette.id > 0 { palette.sample(pos8) } else { primary }, f)
@@ -1169,13 +1272,18 @@ pub fn render_effect_pixel(
         }
         92 => {
             // Spaceships (3 fast ships with short exhaust trails)
-            let mut out = [0, 0, 4];
+            let mut out = [0u8, 0, 4];
             for s in 0..3usize {
                 let head = ((tick as usize * (s + 2)) + s * (len / 3)) % len;
-                let diff = (head + len - idx) % len;
+                let diff = (head + len - (idx % len)) % len;
                 if diff < 7 {
                     let c = hsv_to_rgb((s * 85) as u8, 255, 255);
-                    out = lerp_rgb([0, 0, 0], c, ((7 - diff) * 36) as u8);
+                    let ship = lerp_rgb([0, 0, 0], c, ((7 - diff) * 36) as u8);
+                    out = [
+                        out[0].max(ship[0]),
+                        out[1].max(ship[1]),
+                        out[2].max(ship[2]),
+                    ];
                 }
             }
             out
@@ -1230,7 +1338,7 @@ pub fn render_effect_pixel(
         }
         99 => {
             // Soap (2D: multi-bubble thin-film interference)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 2) as u8;
             let b1 = fast_sin8(((mx * 9) as u8).wrapping_add(t8)) as u16;
             let b2 = fast_sin8(((my * 11) as u8).wrapping_sub(t8)) as u16;
@@ -1240,9 +1348,9 @@ pub fn render_effect_pixel(
         }
         100 => {
             // Octopus (2D: rotating polar tentacle arms around center)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
-            let dx = mx as i32 - 25;
-            let dy = my as i32 - 22;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let dx = mx as i32 - cx_i;
+            let dy = my as i32 - cy_i;
             let r = (dx.abs() + dy.abs()) as u8;
             let arms = ((intensity >> 5).max(4)) as i32;
             let theta = ((dx.wrapping_mul(5) - dy.wrapping_mul(5)) as u8).wrapping_add(if dy >= 0 { 0 } else { 128 });
@@ -1280,13 +1388,13 @@ pub fn render_effect_pixel(
         }
         105 => {
             // Matripix (falling palette columns)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let phase = (mx.wrapping_mul(11) + my + (tick as usize >> 1)) % 18;
             if phase < 5 { palette.sample(((mx * 19 + phase * 30) & 0xFF) as u8) } else { [0, 0, 0] }
         }
         106..=137 => {
             // AudioReactive & 1D/2D hybrid effects
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 1) as u8;
             let bass = audio.fft_bins[0].max(audio.fft_bins[1]);
             let mids = audio.fft_bins[6].max(audio.fft_bins[7]);
@@ -1295,9 +1403,10 @@ pub fn render_effect_pixel(
                 106 => {
                     // Gravimeter (vertical gravity bar + floating peak dot)
                     let level = (audio.volume_smth as usize * len) / 255;
-                    let peak_pos = ((audio.volume.max(audio.volume_smth) as usize * len) / 255).min(len - 1);
-                    if idx == peak_pos { [255, 255, 255] }
-                    else if idx <= level { palette.sample(pos8) }
+                    let peak_val = audio.volume.max(audio.volume_smth);
+                    let peak_pos = ((peak_val as usize * len) / 255).min(len - 1);
+                    if peak_val > 0 && idx == peak_pos { [255, 255, 255] }
+                    else if idx < level { palette.sample(pos8) }
                     else { [0, 0, 0] }
                 }
                 107 => {
@@ -1323,7 +1432,7 @@ pub fn render_effect_pixel(
                 110 => {
                     // Noisemeter (noise-textured VU meter)
                     let reach = (audio.volume_smth as usize * len) / 255;
-                    if idx <= reach {
+                    if idx < reach {
                         let n = fast_sin8(pos8.wrapping_mul(4).wrapping_add(t8));
                         palette.sample(n)
                     } else { [0, 0, 0] }
@@ -1332,33 +1441,33 @@ pub fn render_effect_pixel(
                     // Freqwave (waveform scaled by major_freq_hz)
                     let freq = ((audio.major_freq_hz as usize / 60).clamp(1, 8)) as u8;
                     let v = fast_sin8(pos8.wrapping_mul(freq).wrapping_add(t8));
-                    lerp_rgb([0, 0, 0], hsv_to_rgb((freq * 32).wrapping_add(t8 >> 1), 255, 255), v.min(audio.volume_smth.max(64)))
+                    lerp_rgb([0, 0, 0], hsv_to_rgb(freq.wrapping_mul(32).wrapping_add(t8 >> 1), 255, 255), v.min(audio.volume_smth.max(64)))
                 }
                 112 => {
                     // Freqmatrix (2D frequency columns scrolling smoothly)
                     let bin = ((mx + (tick as usize >> 4)) % 16).min(15);
                     let amp = audio.fft_bins[bin];
-                    if (43usize.saturating_sub(my)) <= ((amp as usize * 44) / 255) {
+                    if max_y.saturating_sub(my) < ((amp as usize * mh) / 255) {
                         hsv_to_rgb((bin * 16) as u8, 255, 255)
                     } else { [0, 0, 0] }
                 }
                 113 => {
                     // GEQ (16-band spectrum bars)
-                    let bin = (mx * 16) / 50;
-                    let amp = audio.fft_bins[bin.min(15)];
-                    let bar_h = (amp as usize * 44) / 255;
-                    if (43usize.saturating_sub(my)) <= bar_h {
-                        palette.sample(((my * 255) / 44) as u8)
+                    let bin = ((mx * 16) / mw).min(15);
+                    let amp = audio.fft_bins[bin];
+                    let bar_h = (amp as usize * mh) / 255;
+                    if max_y.saturating_sub(my) < bar_h {
+                        palette.sample(((my * 255) / mh) as u8)
                     } else {
                         [0, 0, 0]
                     }
                 }
                 114 => {
                     // Waterfall (slow-scrolling 2D audio waterfall)
-                    let row = (my + (tick as usize >> 4)) % 44;
-                    let bin = (mx * 16) / 50;
-                    let amp = audio.fft_bins[bin.min(15)];
-                    let fade = 255u8.saturating_sub((row * 5) as u8);
+                    let row = (my + (tick as usize >> 4)) % mh;
+                    let bin = ((mx * 16) / mw).min(15);
+                    let amp = audio.fft_bins[bin];
+                    let fade = 255u8.saturating_sub(((row * 255) / mh) as u8);
                     lerp_rgb([0, 0, 0], palette.sample(amp), ((amp as u16 * fade as u16) >> 8) as u8)
                 }
                 115 => {
@@ -1374,11 +1483,11 @@ pub fn render_effect_pixel(
                 }
                 117 => {
                     // Noisefire (audio-boosted rising 2D fire)
-                    render_2d_fire(mx, my, tick, intensity.max(bass), palette)
+                    render_2d_fire(mx, my, mh, tick, intensity.max(bass), palette)
                 }
                 118 => {
                     // Puddlepeak (peak-triggered expanding puddles)
-                    let center = ((hash_u32((tick >> 5) as u32) as usize) % len).max(1);
+                    let center = (hash_u32((tick >> 5) as u32) as usize) % len;
                     let r = ((tick & 0x1F) as usize * len) / 64;
                     if idx.abs_diff(center) <= r && (audio.peak || audio.volume_smth > 60) {
                         palette.sample(((idx * 4) as u8).wrapping_add(t8))
@@ -1402,27 +1511,27 @@ pub fn render_effect_pixel(
                 }
                 122 => {
                     // Ripple Peak (concentric 2D ripples launched on peak/beat)
-                    let d = ((mx.abs_diff(25) + my.abs_diff(22)) * 12) as u8;
+                    let d = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 12) as u8;
                     let v = fast_sin8(d.wrapping_sub(t8.wrapping_mul(2)).wrapping_add(if audio.peak { 64 } else { 0 }));
                     lerp_rgb([0, 0, 0], palette.sample(v), audio.volume_smth.max(60))
                 }
                 123 => {
                     // Firenoise (sideways flame turbulence)
-                    render_2d_fire(my, 43usize.saturating_sub(mx.min(43)), tick, intensity, palette)
+                    render_2d_fire(my, max_x.saturating_sub(mx.min(max_x)), mw, tick, intensity, palette)
                 }
                 124 => {
                     // Squared Swirl (Chebyshev square spiral on 2D grid)
-                    let d = mx.abs_diff(25).max(my.abs_diff(22)) as u8;
+                    let d = mx.abs_diff(cx).max(my.abs_diff(cy)) as u8;
                     palette.sample(d.wrapping_mul(16).wrapping_sub(t8.wrapping_mul(2)))
                 }
                 125 => {
                     // Fire2012 2D
-                    render_2d_fire(mx, my, tick, intensity, palette)
+                    render_2d_fire(mx, my, mh, tick, intensity, palette)
                 }
                 126 => {
                     // DNA (double helix)
-                    let y1 = (fast_sin8(pos8.wrapping_add(t8)) as usize * 44) / 255;
-                    let y2 = (fast_sin8(pos8.wrapping_add(t8).wrapping_add(128)) as usize * 44) / 255;
+                    let y1 = (fast_sin8(pos8.wrapping_add(t8)) as usize * mh) / 255;
+                    let y2 = (fast_sin8(pos8.wrapping_add(t8).wrapping_add(128)) as usize * mh) / 255;
                     if my.abs_diff(y1) < 2 {
                         palette.sample(pos8)
                     } else if my.abs_diff(y2) < 2 {
@@ -1440,19 +1549,20 @@ pub fn render_effect_pixel(
                 }
                 128 => {
                     // Metaballs (3 bouncing 2D metaballs)
+                    let scale = (((mw.saturating_mul(mh)).max(16) as u32).saturating_mul(900) / 2200).max(16);
                     let mut energy = 0u32;
                     for b in 0..3u8 {
-                        let bx = (fast_sin8(t8.wrapping_add(b * 85)) as usize * 49) / 255;
-                        let by = (fast_sin8(t8.wrapping_mul(2).wrapping_add(b * 60)) as usize * 43) / 255;
+                        let bx = (fast_sin8(t8.wrapping_add(b * 85)) as usize * max_x) / 255;
+                        let by = (fast_sin8(t8.wrapping_mul(2).wrapping_add(b * 60)) as usize * max_y) / 255;
                         let d2 = (mx.abs_diff(bx).pow(2) + my.abs_diff(by).pow(2)).max(1) as u32;
-                        energy += 900 / d2;
+                        energy += scale / d2;
                     }
                     palette.sample(energy.min(255) as u8)
                 }
                 129 => {
                     // Freqmap (frequency-to-hue radial map)
-                    let d = ((mx.abs_diff(25) + my.abs_diff(22)) * 8) as u8;
-                    let bin = ((mx * 16) / 50).min(15);
+                    let d = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 8) as u8;
+                    let bin = ((mx * 16) / mw).min(15);
                     hsv_to_rgb(d.wrapping_add(t8), 255, audio.fft_bins[bin].max(40))
                 }
                 130 => {
@@ -1460,14 +1570,14 @@ pub fn render_effect_pixel(
                     let half = (len / 2).max(1);
                     let d = idx.abs_diff(half);
                     let reach = (audio.volume_smth as usize * half) / 255;
-                    if d == reach.saturating_add(1) { [255, 255, 255] }
-                    else if d <= reach { palette.sample(((d * 255) / half) as u8) }
+                    if reach > 0 && d == reach { [255, 255, 255] }
+                    else if d < reach { palette.sample(((d * 255) / half) as u8) }
                     else { [0, 0, 0] }
                 }
                 131 => {
                     // Gravfreq (frequency-colored gravity meter)
                     let reach = (bass as usize * len) / 255;
-                    if idx <= reach { hsv_to_rgb(((highs >> 1) + pos8) as u8, 255, 255) } else { [0, 0, 0] }
+                    if idx < reach { hsv_to_rgb((highs >> 1).wrapping_add(pos8), 255, 255) } else { [0, 0, 0] }
                 }
                 132 => {
                     // DJ Light (3-zone RGB beat-reactive wash)
@@ -1480,24 +1590,24 @@ pub fn render_effect_pixel(
                     // Funky Plank (2D scrolling spectrogram plank)
                     let col = (mx + (tick as usize >> 1)) % 16;
                     let amp = audio.fft_bins[col];
-                    if my.abs_diff(22) <= ((amp as usize * 20) / 255) { palette.sample(amp) } else { [0, 0, 0] }
+                    if my.abs_diff(cy) <= ((amp as usize * cy.max(1)) / 255) { palette.sample(amp) } else { [0, 0, 0] }
                 }
                 134 => {
                     // Center Bars (symmetrical horizontal center-out EQ bars)
-                    let bin = ((my * 16) / 44).min(15);
-                    let reach = (audio.fft_bins[bin] as usize * 25) / 255;
-                    if mx.abs_diff(25) <= reach { palette.sample((bin * 16) as u8) } else { [0, 0, 0] }
+                    let bin = ((my * 16) / mh).min(15);
+                    let reach = (audio.fft_bins[bin] as usize * cx.max(1)) / 255;
+                    if mx.abs_diff(cx) < reach { palette.sample((bin * 16) as u8) } else { [0, 0, 0] }
                 }
                 135 => {
                     // Pulser (expanding concentric audio pulses)
-                    let d = ((mx.abs_diff(25) + my.abs_diff(22)) * 10) as u8;
+                    let d = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 10) as u8;
                     let ring = fast_sin8(d.wrapping_sub(t8.wrapping_mul(3)));
                     lerp_rgb([0, 0, 0], palette.sample(d), if ring > 160 { audio.volume_smth.max(90) } else { 0 })
                 }
                 136 => {
                     // Blurz (smooth decaying FFT trails across 2D rows)
-                    let bin = ((mx * 16) / 50).min(15);
-                    let fade = 255u8.saturating_sub(my.saturating_mul(6).min(255) as u8);
+                    let bin = ((mx * 16) / mw).min(15);
+                    let fade = 255u8.saturating_sub(((my * 255) / mh).min(255) as u8);
                     lerp_rgb([0, 0, 0], palette.sample((bin * 16) as u8), ((audio.fft_bins[bin] as u16 * fade as u16) >> 8) as u8)
                 }
                 _ => {
@@ -1509,10 +1619,10 @@ pub fn render_effect_pixel(
         }
         138..=178 => {
             // 2D Matrix & Polar/Geometric effects (every ID distinct)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 1) as u8;
-            let dx = mx as i32 - 25;
-            let dy = my as i32 - 22;
+            let dx = mx as i32 - cx_i;
+            let dy = my as i32 - cy_i;
             match effect_id {
                 138 => {
                     // Waverly (intersecting 2D sine waves)
@@ -1528,17 +1638,21 @@ pub fn render_effect_pixel(
                 }
                 140 => {
                     // Colored Bursts (4 contracting/expanding bursts)
-                    let d = ((mx % 25).abs_diff(12) + (my % 22).abs_diff(11)) as u8;
+                    let qw = (mw / 2).max(1);
+                    let qh = (mh / 2).max(1);
+                    let d = ((mx % qw).abs_diff(qw / 2) + (my % qh).abs_diff(qh / 2)) as u8;
                     palette.sample(d.wrapping_mul(18).wrapping_sub(t8.wrapping_mul(2)))
                 }
                 141 => {
                     // Julia (fixed-point animated Julia fractal)
-                    let mut zr = dx * 10;
-                    let mut zi = dy * 12;
-                    let cr = (fast_sin8(t8) as i32 - 128) * 2;
-                    let ci = (fast_sin8(t8.wrapping_add(64)) as i32 - 128) * 2;
+                    let mut zr = (dx as i64) * 250 / (cx_i.max(1) as i64);
+                    let mut zi = (dy as i64) * 264 / (cy_i.max(1) as i64);
+                    let cr = ((fast_sin8(t8) as i32 - 128) * 2) as i64;
+                    let ci = ((fast_sin8(t8.wrapping_add(64)) as i32 - 128) * 2) as i64;
                     let mut iter = 0u8;
-                    while iter < 12 && (zr * zr + zi * zi) < 65536 {
+                    while iter < 12
+                        && zr.saturating_mul(zr).saturating_add(zi.saturating_mul(zi)) < 65536
+                    {
                         let nr = ((zr * zr - zi * zi) >> 8) + cr;
                         zi = ((zr * zi) >> 7) + ci;
                         zr = nr;
@@ -1562,7 +1676,7 @@ pub fn render_effect_pixel(
                 144 => {
                     // Polar Lights (vertical swaying aurora curtains)
                     let curtain = fast_sin8(((mx * 9) as u8).wrapping_add(t8 >> 1).wrapping_add((my as u8).wrapping_mul(3)));
-                    let fade = 255u8.saturating_sub((my * 5) as u8);
+                    let fade = 255u8.saturating_sub(((my * 255) / mh).min(255) as u8);
                     lerp_rgb([0, 8, 16], lerp_rgb([0, 255, 130], [140, 40, 255], curtain), fade)
                 }
                 145 => {
@@ -1573,14 +1687,14 @@ pub fn render_effect_pixel(
                 }
                 146 => {
                     // Lissajous (2D figure-8 glowing trail)
-                    let lx = (fast_sin8(t8) as i32 * 22) / 255;
-                    let ly = (fast_sin8(t8.wrapping_mul(2).wrapping_add(64)) as i32 * 18) / 255;
+                    let lx = (fast_sin8(t8) as i32 * cx_i.max(1)) / 255;
+                    let ly = (fast_sin8(t8.wrapping_mul(2).wrapping_add(64)) as i32 * cy_i.max(1)) / 255;
                     if dx.abs_diff(lx) < 3 && dy.abs_diff(ly) < 3 { primary } else { [0, 0, 12] }
                 }
                 147 => {
                     // Frizzles (tangled ribbon curves)
-                    let y1 = (fast_sin8(((mx * 11) as u8).wrapping_add(t8)) as usize * 43) / 255;
-                    let y2 = (fast_sin8(((mx * 17) as u8).wrapping_sub(t8.wrapping_mul(2))) as usize * 43) / 255;
+                    let y1 = (fast_sin8(((mx * 11) as u8).wrapping_add(t8)) as usize * max_y) / 255;
+                    let y2 = (fast_sin8(((mx * 17) as u8).wrapping_sub(t8.wrapping_mul(2))) as usize * max_y) / 255;
                     if my.abs_diff(y1) < 2 { primary } else if my.abs_diff(y2) < 2 { palette.sample(160) } else { [0, 0, 0] }
                 }
                 148 => {
@@ -1607,19 +1721,21 @@ pub fn render_effect_pixel(
                 }
                 152 => {
                     // DNA Spiral (diagonal double helix)
-                    let y1 = (fast_sin8(((mx * 12) as u8).wrapping_add(t8)) as usize * 43) / 255;
-                    let y2 = (fast_sin8(((mx * 12) as u8).wrapping_add(t8).wrapping_add(128)) as usize * 43) / 255;
+                    let y1 = (fast_sin8(((mx * 12) as u8).wrapping_add(t8)) as usize * max_y) / 255;
+                    let y2 = (fast_sin8(((mx * 12) as u8).wrapping_add(t8).wrapping_add(128)) as usize * max_y) / 255;
                     if my.abs_diff(y1) < 2 { hsv_to_rgb(t8, 255, 255) }
                     else if my.abs_diff(y2) < 2 { hsv_to_rgb(t8.wrapping_add(128), 255, 255) }
                     else { [0, 0, 0] }
                 }
                 153 => {
                     // Black Hole (2D: dark core + orbiting accretion particles)
-                    let r2 = dx * dx + dy * dy;
+                    let ndx = dx as i64 * 25 / cx_i.max(1) as i64;
+                    let ndy = dy as i64 * 22 / cy_i.max(1) as i64;
+                    let r2 = ndx.saturating_mul(ndx).saturating_add(ndy.saturating_mul(ndy));
                     if r2 < 24 {
                         [0, 0, 0]
                     } else if r2 < 160 {
-                        let orbit = ((dx * 4 - dy * 4) as u8).wrapping_add((r2 as u8).wrapping_mul(2).wrapping_sub(t8.wrapping_mul(3)));
+                        let orbit = ((ndx * 4 - ndy * 4) as u8).wrapping_add((r2 as u8).wrapping_mul(2).wrapping_sub(t8.wrapping_mul(3)));
                         palette.sample(fast_sin8(orbit))
                     } else {
                         let star = hash_u32((mx as u32 * 97) ^ (my as u32 * 193));
@@ -1628,8 +1744,10 @@ pub fn render_effect_pixel(
                 }
                 154 => {
                     // Wavesins (layered 2D sine horizons)
-                    let h1 = (fast_sin8(((mx * 8) as u8).wrapping_add(t8)) as usize * 30) / 255 + 7;
-                    if my >= h1 { palette.sample(((my - h1) * 7) as u8) } else { [0, 0, 16] }
+                    let amp_h = ((mh * 30) / 44).max(1);
+                    let base_h = (mh * 7) / 44;
+                    let h1 = (fast_sin8(((mx * 8) as u8).wrapping_add(t8)) as usize * amp_h) / 255 + base_h;
+                    if my >= h1 { palette.sample((((my - h1) * 255) / mh) as u8) } else { [0, 0, 16] }
                 }
                 155 => {
                     // Rocktaves (musical octave note hue sweep)
@@ -1643,19 +1761,21 @@ pub fn render_effect_pixel(
                 }
                 156 => {
                     // Akemi (animated music-bobbing mascot face)
+                    let adx = (dx as i64 * 25 / cx_i.max(1) as i64) as i32;
+                    let ady = (dy as i64 * 22 / cy_i.max(1) as i64) as i32;
                     let bob = ((audio.volume_smth as i32 * 3) / 255) - 1;
-                    let ay = dy - bob;
+                    let ay = ady - bob;
                     let blink = (tick & 0x3F) > 60;
-                    let hair = dy < -10 && dx.abs() < 16;
-                    let eye = (dx.abs() - 8).abs() < 3 && (ay + 4).abs() < (if blink { 1 } else { 3 });
-                    let cheek = (dx.abs() - 11).abs() < 2 && (ay - 2).abs() < 2;
+                    let hair = ady < -10 && adx.abs() < 16;
+                    let eye = (adx.abs() - 8).abs() < 3 && (ay + 4).abs() < (if blink { 1 } else { 3 });
+                    let cheek = (adx.abs() - 11).abs() < 2 && (ay - 2).abs() < 2;
                     let mouth_h = 2 + ((audio.volume_smth as i32 * 3) / 255);
-                    let mouth = ay > 4 && ay < (4 + mouth_h) && dx.abs() < 8;
+                    let mouth = ay > 4 && ay < (4 + mouth_h) && adx.abs() < 8;
                     if eye { [0, 230, 255] }
                     else if cheek { [255, 80, 130] }
                     else if mouth { [255, 40, 110] }
-                    else if hair { palette.sample(t8.wrapping_add((dx as u8).wrapping_mul(4))) }
-                    else if dx.abs() < 15 && ay.abs() < 15 { [24, 18, 36] }
+                    else if hair { palette.sample(t8.wrapping_add((adx as u8).wrapping_mul(4))) }
+                    else if adx.abs() < 15 && ay.abs() < 15 { [24, 18, 36] }
                     else { [4, 2, 10] }
                 }
                 157 => {
@@ -1701,8 +1821,8 @@ pub fn render_effect_pixel(
                 }
                 164 => {
                     // 2D Snow (gentle drifting snowflakes)
-                    let fall = (my + 44 - ((tick as usize >> 2) % 44)) % 44;
-                    let drift = (mx + (fast_sin8((my * 9) as u8) as usize >> 6)) % 50;
+                    let fall = (my + mh - ((tick as usize >> 2) % mh)) % mh;
+                    let drift = (mx + (fast_sin8((my * 9) as u8) as usize >> 6)) % mw;
                     let h = hash_u32((drift as u32).wrapping_mul(97) ^ (fall as u32).wrapping_mul(193));
                     if (h & 0x3F) == 0 { [220, 240, 255] } else { [0, 4, 16] }
                 }
@@ -1714,25 +1834,29 @@ pub fn render_effect_pixel(
                 }
                 166 => {
                     // 2D Rings
-                    let d = (mx.abs_diff(25) + my.abs_diff(22)) as u8;
+                    let d = (mx.abs_diff(cx) + my.abs_diff(cy)) as u8;
                     let ring = (d.wrapping_sub(t8 >> 1)) % 8;
                     if ring < 3 { palette.sample(d.wrapping_mul(8)) } else { [0, 0, 0] }
                 }
                 175 => {
                     // 2D Beat Rings (audio-pulsed expanding rings)
-                    let d = (mx.abs_diff(25) + my.abs_diff(22)) as u8;
+                    let d = (mx.abs_diff(cx) + my.abs_diff(cy)) as u8;
                     let ring = (d.wrapping_sub(t8)) % 8;
                     if ring < 3 { lerp_rgb([0, 0, 0], palette.sample(d.wrapping_mul(10)), audio.volume_smth.max(64)) } else { [0, 0, 0] }
                 }
                 167 => {
                     // 2D Crossfade (quadrant crossfading gradients)
-                    let q = ((mx / 25) * 64 + (my / 22) * 128) as u8;
+                    let qw = (mw / 2).max(1);
+                    let qh = (mh / 2).max(1);
+                    let q = ((mx / qw) * 64 + (my / qh) * 128) as u8;
                     palette.sample(t8.wrapping_add(q))
                 }
                 168 => {
                     // 2D Interference (2-source wave interference)
-                    let d1 = (mx.abs_diff(12) + my.abs_diff(22)) as u8;
-                    let d2 = (mx.abs_diff(38) + my.abs_diff(22)) as u8;
+                    let s1x = mw / 4;
+                    let s2x = (mw * 3) / 4;
+                    let d1 = (mx.abs_diff(s1x) + my.abs_diff(cy)) as u8;
+                    let d2 = (mx.abs_diff(s2x) + my.abs_diff(cy)) as u8;
                     let w1 = fast_sin8(d1.wrapping_mul(16).wrapping_sub(t8.wrapping_mul(2))) as u16;
                     let w2 = fast_sin8(d2.wrapping_mul(16).wrapping_sub(t8.wrapping_mul(2))) as u16;
                     palette.sample(((w1 + w2) >> 1) as u8)
@@ -1757,8 +1881,16 @@ pub fn render_effect_pixel(
                 172 => {
                     // 2D Boids (6 flocking dots orbiting)
                     for b in 0..6u8 {
-                        let bx = (fast_sin8(t8.wrapping_add(b * 43)) as usize * 48) / 255 + 1;
-                        let by = (fast_sin8(t8.wrapping_mul(2).wrapping_add(b * 29)) as usize * 42) / 255 + 1;
+                        let bx = if mw > 2 {
+                            (fast_sin8(t8.wrapping_add(b * 43)) as usize * (mw - 2)) / 255 + 1
+                        } else {
+                            (fast_sin8(t8.wrapping_add(b * 43)) as usize * max_x) / 255
+                        };
+                        let by = if mh > 2 {
+                            (fast_sin8(t8.wrapping_mul(2).wrapping_add(b * 29)) as usize * (mh - 2)) / 255 + 1
+                        } else {
+                            (fast_sin8(t8.wrapping_mul(2).wrapping_add(b * 29)) as usize * max_y) / 255
+                        };
                         if mx.abs_diff(bx) < 2 && my.abs_diff(by) < 2 { return hsv_to_rgb(b * 42, 255, 255); }
                     }
                     [0, 0, 8]
@@ -1770,15 +1902,15 @@ pub fn render_effect_pixel(
                 }
                 174 => {
                     // 2D Spectrum (2D vertical spectrum bars)
-                    let bin = ((mx * 16) / 50).min(15);
-                    let h = (audio.fft_bins[bin].max(40) as usize * 44) / 255;
-                    if 43usize.saturating_sub(my) <= h { hsv_to_rgb((bin * 16) as u8, 255, 255) } else { [0, 0, 0] }
+                    let bin = ((mx * 16) / mw).min(15);
+                    let h = (audio.fft_bins[bin].max(40) as usize * mh) / 255;
+                    if max_y.saturating_sub(my) <= h { hsv_to_rgb((bin * 16) as u8, 255, 255) } else { [0, 0, 0] }
                 }
                 176 => {
                     // 2D Audio Tunnel
                     let d = dx.abs().max(dy.abs()) as u8;
                     let ring = (d.wrapping_sub(t8)) % 6;
-                    if ring < 2 { lerp_rgb([0, 0, 0], palette.sample(d * 10), audio.volume_smth.max(80)) } else { [0, 0, 0] }
+                    if ring < 2 { lerp_rgb([0, 0, 0], palette.sample(d.wrapping_mul(10)), audio.volume_smth.max(80)) } else { [0, 0, 0] }
                 }
                 177 => {
                     // 2D Audio Swirl
@@ -1787,9 +1919,9 @@ pub fn render_effect_pixel(
                 }
                 _ => {
                     // 178: 2D Audio Bars (mirrored horizontal bars)
-                    let bin = ((my * 16) / 44).min(15);
-                    let w = (audio.fft_bins[bin].max(32) as usize * 25) / 255;
-                    if mx.abs_diff(25) <= w { palette.sample((bin * 16) as u8) } else { [0, 0, 0] }
+                    let bin = ((my * 16) / mh).min(15);
+                    let w = (audio.fft_bins[bin].max(32) as usize * cx.max(1)) / 255;
+                    if mx.abs_diff(cx) <= w { palette.sample((bin * 16) as u8) } else { [0, 0, 0] }
                 }
             }
         }
@@ -1837,7 +1969,7 @@ pub fn render_effect_pixel(
             // 1D Comet Dual
             let h1 = (tick as usize * 2) % len;
             let h2 = len.saturating_sub(1 + h1);
-            let d1 = (h1 + len - idx) % len;
+            let d1 = (h1 + len - (idx % len)) % len;
             let d2 = (idx + len - h2) % len;
             if d1 < 12 { lerp_rgb([0, 0, 0], primary, ((12 - d1) * 21) as u8) }
             else if d2 < 12 { lerp_rgb([0, 0, 0], palette.sample(160), ((12 - d2) * 21) as u8) }
@@ -1846,7 +1978,7 @@ pub fn render_effect_pixel(
         187 => {
             // 1D Comet Rainbow
             let head = (tick as usize * 2) % len;
-            let d = (head + len - idx) % len;
+            let d = (head + len - (idx % len)) % len;
             if d < 16 { hsv_to_rgb(((tick >> 1) as u8).wrapping_add((d * 12) as u8), 255, ((16 - d) * 15) as u8) } else { [0, 0, 0] }
         }
         188 => {
@@ -1920,29 +2052,30 @@ pub fn render_effect_pixel(
         }
         202 => {
             // Audio 2D Pulse
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
-            let dist = ((mx.abs_diff(25) + my.abs_diff(22)) * 10) as u8;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let dist = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 10) as u8;
             let v = fast_sin8(dist.wrapping_sub((tick << 1) as u8).wrapping_add(audio.volume_smth));
             lerp_rgb([0, 0, 0], palette.sample(v), audio.volume_smth.max(40))
         }
         203 => {
             // Audio 2D Spectro (scrolling 2D spectrogram)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
-            let bin = ((my * 16) / 44).min(15);
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let bin = ((my * 16) / mh).min(15);
             let amp = audio.fft_bins[bin];
-            let wave = ((mx + (tick as usize >> 1)) % 50) < 3;
+            let wave = ((mx + (tick as usize >> 1)) % mw) < 3;
             lerp_rgb([0, 0, 0], hsv_to_rgb((bin * 16) as u8, 255, 255), if wave { 255 } else { amp })
         }
         204 => {
             // Audio 2D Fireworks (radial burst on peak)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
-            let d = mx.abs_diff(25) + my.abs_diff(22);
-            let r = (tick as usize >> 1) % 28;
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
+            let d = mx.abs_diff(cx) + my.abs_diff(cy);
+            let r_lim = (((cx + cy) * 3) / 5).max(4);
+            let r = (tick as usize >> 1) % r_lim;
             if d.abs_diff(r) < 3 && (audio.peak || audio.volume_smth > 50) { palette.sample((d * 9) as u8) } else { [0, 0, 0] }
         }
         205..=220 => {
             // OpenRGB Effects suite (all 16 distinct)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 1) as u8;
             match effect_id {
                 205 => {
@@ -1953,8 +2086,8 @@ pub fn render_effect_pixel(
                 }
                 206 => {
                     // OpenRGB Color Wheel (2D radial color wheel)
-                    let dx = mx as i32 - 25;
-                    let dy = my as i32 - 22;
+                    let dx = mx as i32 - cx_i;
+                    let dy = my as i32 - cy_i;
                     let ang = ((dx - dy) * 5) as u8;
                     hsv_to_rgb(ang.wrapping_add(t8), 255, 255)
                 }
@@ -1970,8 +2103,8 @@ pub fn render_effect_pixel(
                 }
                 209 => {
                     // OpenRGB Hypnotoad (swirling spiral rainbow)
-                    let dx = mx as i32 - 25;
-                    let dy = my as i32 - 22;
+                    let dx = mx as i32 - cx_i;
+                    let dy = my as i32 - cy_i;
                     let r = ((dx * dx + dy * dy) >> 2) as u8;
                     let hue = r.wrapping_sub(t8.wrapping_mul(2)).wrapping_add(((mx ^ my) as u8).wrapping_mul(4));
                     hsv_to_rgb(hue, 255, 255)
@@ -1998,7 +2131,7 @@ pub fn render_effect_pixel(
                 }
                 214 => {
                     // OpenRGB Rotating Beam (sweeping 2D beam)
-                    let beam = ((mx as i32 - 25) + (my as i32 - 22)) as u8;
+                    let beam = ((mx as i32 - cx_i) + (my as i32 - cy_i)) as u8;
                     if beam.wrapping_add(t8) < 28 { primary } else { [0, 0, 0] }
                 }
                 215 => {
@@ -2009,7 +2142,7 @@ pub fn render_effect_pixel(
                 }
                 216 => {
                     // OpenRGB Wavy (2D undulating wave)
-                    let wy = (fast_sin8(((mx * 9) as u8).wrapping_add(t8)) as usize * 43) / 255;
+                    let wy = (fast_sin8(((mx * 9) as u8).wrapping_add(t8)) as usize * max_y) / 255;
                     if my.abs_diff(wy) < 4 { hsv_to_rgb(pos8.wrapping_add(t8), 255, 255) } else { [0, 0, 12] }
                 }
                 217 => {
@@ -2039,12 +2172,12 @@ pub fn render_effect_pixel(
         }
         221..=227 => {
             // Artemis RGB & Aurora RGB effects (all 7 distinct)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 1) as u8;
             match effect_id {
                 221 => {
                     // Artemis Radial Gradient
-                    let d = ((mx.abs_diff(25) + my.abs_diff(22)) * 9) as u8;
+                    let d = ((mx.abs_diff(cx) + my.abs_diff(cy)) * 9) as u8;
                     palette.sample(d.wrapping_sub(t8))
                 }
                 222 => {
@@ -2062,8 +2195,8 @@ pub fn render_effect_pixel(
                 224 => {
                     // Aurora Health Bar (green -> yellow -> red level by intensity)
                     let fill = (intensity as usize * len) / 255;
-                    if idx <= fill {
-                        let hue = ((fill * 96) / len) as u8;
+                    if idx < fill {
+                        let hue = 96u8.saturating_sub(((idx * 96) / len) as u8);
                         hsv_to_rgb(hue, 255, 255)
                     } else {
                         [10, 10, 10]
@@ -2106,7 +2239,7 @@ pub fn render_effect_pixel(
                     let half = (len / 2).max(1);
                     let d = idx.abs_diff(half);
                     let reach = (audio.volume_smth as usize * half) / 255;
-                    if d <= reach { hsv_to_rgb(((d * 255) / half) as u8, 255, 255) } else { [0, 0, 0] }
+                    if d < reach { hsv_to_rgb(((d * 255) / half) as u8, 255, 255) } else { [0, 0, 0] }
                 }
                 _ => {
                     // 231: KVIZ Spectrum (smooth 16-bin spectrum)
@@ -2131,9 +2264,9 @@ pub fn render_effect_pixel(
                 _ => hsv_to_rgb(pos8.wrapping_sub(t8), 255, 255), // Razer Chroma Wave
             }
         }
-        _ => {
+        235..=254 => {
             // 235..=254: LedFx Audio-Reactive & 2D effects (all 20 distinct)
-            let (mx, my) = matrix.unwrap_or((idx % 50, idx / 50));
+            let (mx, my) = matrix.unwrap_or((idx % mw, idx / mw));
             let t8 = (tick >> 1) as u8;
             let bass = ((audio.fft_bins[0] as u16 + audio.fft_bins[1] as u16 + audio.fft_bins[2] as u16) / 3) as u8;
             let mids = ((audio.fft_bins[5] as u16 + audio.fft_bins[6] as u16 + audio.fft_bins[7] as u16) / 3) as u8;
@@ -2171,7 +2304,7 @@ pub fn render_effect_pixel(
                     let half = (len / 2).max(1);
                     let d = idx.abs_diff(half);
                     let reach = (bass as usize * half) / 255;
-                    if d <= reach {
+                    if d < reach {
                         palette.sample(((d * 255) / half) as u8)
                     } else if effect_id == 248 && (hash_u32(idx as u32 ^ tick as u32) & 0x3F) < (highs as u32 >> 2) {
                         [255, 255, 255]
@@ -2209,14 +2342,15 @@ pub fn render_effect_pixel(
                         (idx.abs_diff(half) * 16) / half
                     } else {
                         bin
-                    };
-                    let val = audio.fft_bins[b.min(15)];
+                    }
+                    .min(15);
+                    let val = audio.fft_bins[b];
                     lerp_rgb([0, 0, 0], palette.sample((b * 16) as u8), val)
                 }
                 247 => {
                     // LedFx Magnitude (strip-fill VU)
                     let reach = (audio.volume_smth as usize * len) / 255;
-                    if idx <= reach { palette.sample(pos8) } else { [0, 0, 0] }
+                    if idx < reach { palette.sample(pos8) } else { [0, 0, 0] }
                 }
                 249 | 250 => {
                     // LedFx Melt / Melt & Sparkle
@@ -2234,15 +2368,15 @@ pub fn render_effect_pixel(
                 }
                 253 => {
                     // LedFx 2D Equalizer (vertical 16-band melbank bars)
-                    let b = (mx * 16) / 50;
-                    let bar_h = (audio.fft_bins[b.min(15)] as usize * 44) / 255;
-                    if (43usize.saturating_sub(my)) <= bar_h {
-                        palette.sample(((my * 255) / 44) as u8)
+                    let b = ((mx * 16) / mw).min(15);
+                    let bar_h = (audio.fft_bins[b] as usize * mh) / 255;
+                    if max_y.saturating_sub(my) < bar_h {
+                        palette.sample(((my * 255) / mh) as u8)
                     } else {
                         [0, 0, 0]
                     }
                 }
-                _ => {
+                254 => {
                     // 254: LedFx 2D Digital Rain
                     let phase = (mx.wrapping_mul(7) + my + (tick as usize) + (audio.volume_smth as usize >> 4)) % 20;
                     if phase == 0 {
@@ -2253,8 +2387,10 @@ pub fn render_effect_pixel(
                         [0, 0, 0]
                     }
                 }
+                _ => [0, 0, 0],
             }
         }
+        _ => [0, 0, 0],
     }
 }
 
@@ -2270,8 +2406,9 @@ mod tests {
         let mut violent = Vec::new();
 
         for fx in 0..=254 {
-            // Skip intentional strobe effects (23..=25, 242, 244)
-            if matches!(fx, 23..=25 | 242 | 244) {
+            // Skip intentional strobe effects (23..=25, 242, 244) and stateful particle
+            // modes handled separately outside render_effect_pixel (39..=41, 200..=201).
+            if matches!(fx, 23..=25 | 39..=41 | 200..=201 | 242 | 244) {
                 continue;
             }
             let mut prev = render_effect_pixel(fx, 10, 50, 0, 128, 128, [255, 0, 0], [0, 0, 0], &pals[1], Some((10, 0)), &audio);

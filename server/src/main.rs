@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 
@@ -24,9 +24,9 @@ async fn main() {
         if let Some(preset) = initial_auto.presets.get(&initial_cfg.boot_preset) {
             initial_cfg.on = true;
             apply_global_preset(&mut initial_cfg, &initial_auto, preset);
-            initial_cfg.apply_auto_fps();
         }
     }
+    initial_cfg.apply_auto_fps();
     let config_store = Arc::new(ArcSwap::from_pointee(initial_cfg));
     let ledmap_store = Arc::new(ArcSwap::from_pointee(load_or_default::<LedMap>(
         Path::new("data/ledmap.json"),
@@ -52,8 +52,16 @@ async fn main() {
 
     {
         let cfg = config_store.load();
-        if let Some(ref broker) = cfg.mqtt_broker {
-            let _ = publish_ha_discovery_mqtt(broker, &cfg.mqtt_topic);
+        if let Some(broker) = cfg.mqtt_broker.clone() {
+            let topic = cfg.mqtt_topic.clone();
+            std::thread::Builder::new()
+                .name("mqtt-ha-discovery".to_string())
+                .spawn(move || {
+                    if let Err(e) = publish_ha_discovery_mqtt(&broker, &topic) {
+                        eprintln!("HA MQTT discovery failed for {}: {}", broker, e);
+                    }
+                })
+                .ok();
         }
     }
 
@@ -63,27 +71,51 @@ async fn main() {
         tokio::spawn(async move {
             let mut rt = AutomationRuntime::default();
             let mut interval = tokio::time::interval(Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_tick = Instant::now();
             loop {
                 interval.tick().await;
-                let secs = SystemTime::now()
+                let now = Instant::now();
+                let dt_ms = now.duration_since(last_tick).as_millis() as u64;
+                last_tick = now;
+                let unix_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
-                    .as_secs();
-                let hour = ((secs / 3600) % 24) as u8;
-                let minute = ((secs / 60) % 60) as u8;
-                {
+                    .as_secs() as i64;
+                let should_persist = {
                     let _guard = ws2811_server::automation::cfg_write_lock()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let mut cfg = (**auto_cfg.load()).clone();
-                    let changed = if let Ok(st) = auto_store.lock() {
-                        rt.tick(100, &mut cfg, &st, hour, minute)
-                    } else {
-                        false
+                    let prev_nl_on = cfg.nightlight.on;
+                    let changed = {
+                        let st = auto_store.lock().unwrap_or_else(|e| e.into_inner());
+                        rt.tick_at(dt_ms, &mut cfg, &st, unix_secs)
                     };
                     if changed {
                         cfg.apply_auto_fps();
+                        let persist =
+                            (prev_nl_on && !cfg.nightlight.on) || rt.last_schedule_fired;
                         auto_cfg.store(Arc::new(cfg));
+                        persist
+                    } else {
+                        false
+                    }
+                };
+                if should_persist {
+                    let save_cfg = Arc::clone(&auto_cfg);
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _guard = ws2811_server::automation::cfg_write_lock()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let cur = save_cfg.load();
+                        ws2811_server::automation::save_atomic(Path::new("data/cfg.json"), &**cur)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("Failed to persist data/cfg.json: {}", e),
+                        Err(e) => eprintln!("Failed to join cfg.json persist task: {}", e),
                     }
                 }
             }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,11 +9,11 @@ use arc_swap::ArcSwap;
 use crate::audio::{AudioChannel, AudioFrame};
 use crate::automation::EngineConfig;
 use crate::color::{
-    apply_abl, build_gamma_lut, builtin_palettes, estimate_ma, scale_rgb, selectable_palette,
-    Palette, TransitionStyle,
+    apply_abl, build_gamma_lut, builtin_palettes, estimate_ma, scale_rgb,
+    selectable_palette_cached, Palette, TransitionStyle,
 };
 use crate::discovery::PicoStatusSnapshot;
-use crate::effects::{render_effect_pixel, ParticlePool};
+use crate::effects::{render_effect_pixel_dims, ParticlePool};
 use crate::fx_modes::{fx_non_ps_defaults, fx_non_ps_is_2d, run_fx_non_ps_mode};
 use crate::fx_particle_modes::{fx_ps_defaults, fx_ps_is_2d, run_fx_ps_mode};
 use crate::fx_runtime::{
@@ -51,6 +51,18 @@ pub enum TestOverride {
     },
 }
 
+#[inline]
+fn total_physical_leds(cfg: &EngineConfig) -> usize {
+    if cfg.outputs.is_empty() {
+        TOTAL_LEDS
+    } else {
+        cfg.outputs
+            .iter()
+            .fold(0usize, |a, o| a.saturating_add(o.led_count))
+            .min(TOTAL_LEDS)
+    }
+}
+
 /// Fills a caller-provided physical-LED boolean mask marking every LED belonging
 fn fill_segment_physical_mask(
     cfg: &EngineConfig,
@@ -62,6 +74,7 @@ fn fill_segment_physical_mask(
         mask.resize(TOTAL_LEDS, false);
     }
     mask.fill(false);
+    let total_physical = total_physical_leds(cfg);
     for seg in &cfg.segments {
         let keep = seg.locked || (include_active_effects && seg.on && seg.len > 0);
         if !keep {
@@ -70,8 +83,10 @@ fn fill_segment_physical_mask(
         let s = seg.start.min(TOTAL_LEDS);
         let e = seg.start.saturating_add(seg.len).min(TOTAL_LEDS);
         for k in s..e {
-            if let Some(p) = ledmap.resolve(k, TOTAL_LEDS) {
-                mask[p] = true;
+            if let Some(p) = ledmap.resolve(k, total_physical) {
+                if p < TOTAL_LEDS {
+                    mask[p] = true;
+                }
             }
             if let Some(cl) = ledmap.clones.get(k) {
                 for &cp in cl {
@@ -142,7 +157,7 @@ pub fn apply_test_override(
             if let Some(target_idx) = pico_idx {
                 let mut offset = 0usize;
                 for (i, out) in cfg.outputs.iter().enumerate() {
-                    let end = (offset + out.led_count).min(TOTAL_LEDS);
+                    let end = offset.saturating_add(out.led_count).min(TOTAL_LEDS);
                     if i == target_idx {
                         fill_range(logical_buf, physical_buf, offset, end, col);
                         break;
@@ -153,8 +168,7 @@ pub fn apply_test_override(
                 let total = cfg
                     .outputs
                     .iter()
-                    .map(|o| o.led_count)
-                    .sum::<usize>()
+                    .fold(0usize, |a, o| a.saturating_add(o.led_count))
                     .min(TOTAL_LEDS);
                 fill_range(logical_buf, physical_buf, 0, total, col);
             }
@@ -164,7 +178,7 @@ pub fn apply_test_override(
             if blink_on {
                 let mut offset = 0usize;
                 for (i, out) in cfg.outputs.iter().enumerate() {
-                    let end = (offset + out.led_count).min(TOTAL_LEDS);
+                    let end = offset.saturating_add(out.led_count).min(TOTAL_LEDS);
                     if i == pico_idx {
                         fill_range(logical_buf, physical_buf, offset, end, col);
                         break;
@@ -181,19 +195,18 @@ pub fn apply_test_override(
         } => {
             let mut offset = 0usize;
             for (i, out) in cfg.outputs.iter().enumerate() {
-                let end = (offset + out.led_count).min(TOTAL_LEDS);
+                let end = offset.saturating_add(out.led_count).min(TOTAL_LEDS);
                 if i == pico_idx {
                     if !out.pin_lengths.is_empty() {
                         let rel: usize = out
                             .pin_lengths
                             .iter()
                             .take(pin_idx)
-                            .map(|&l| l as usize)
-                            .sum();
+                            .fold(0usize, |acc, &l| acc.saturating_add(l as usize));
                         let pin_len = out.pin_lengths.get(pin_idx).copied().unwrap_or(0) as usize;
                         if pin_len > 0 {
-                            let p_start = (offset + rel).min(end);
-                            let p_end = (p_start + len.max(1).min(pin_len)).min(end);
+                            let p_start = offset.saturating_add(rel).min(end);
+                            let p_end = p_start.saturating_add(len.max(1).min(pin_len)).min(end);
                             fill_range(logical_buf, physical_buf, p_start, p_end, col);
                         }
                     } else {
@@ -204,9 +217,16 @@ pub fn apply_test_override(
                         } else {
                             out.led_count
                         };
-                        let p_start = (offset + pin_idx * lpp).min(end);
-                        let p_end = (p_start + len.max(1).min(lpp.max(1))).min(end);
-                        fill_range(logical_buf, physical_buf, p_start, p_end, col);
+                        if lpp == 0 {
+                            break;
+                        }
+                        if let Some(rel) = pin_idx.checked_mul(lpp) {
+                            if let Some(raw_start) = offset.checked_add(rel) {
+                                let p_start = raw_start.min(end);
+                                let p_end = p_start.saturating_add(len.max(1).min(lpp)).min(end);
+                                fill_range(logical_buf, physical_buf, p_start, p_end, col);
+                            }
+                        }
                     }
                     break;
                 }
@@ -217,7 +237,7 @@ pub fn apply_test_override(
 
     let mut offset_leds = 0usize;
     for out in &cfg.outputs {
-        let end_leds = (offset_leds + out.led_count).min(TOTAL_LEDS);
+        let end_leds = offset_leds.saturating_add(out.led_count).min(TOTAL_LEDS);
         if end_leds > offset_leds {
             out.color_order
                 .apply_slice(&mut physical_buf[offset_leds * 3..end_leds * 3]);
@@ -408,7 +428,7 @@ impl Default for LagMonitor {
 impl LagMonitor {
     pub fn new() -> Self {
         Self {
-            window_samples: Vec::with_capacity(512),
+            window_samples: Vec::with_capacity(1024),
             win_max_work_us: 0,
             win_max_render_us: 0,
             win_max_udp_us: 0,
@@ -478,7 +498,7 @@ impl LagMonitor {
     }
 
     pub fn on_frame(&mut self, s: FrameTiming, epoch_ms_fn: fn() -> u64) {
-        if self.window_samples.len() < 512 {
+        if self.window_samples.len() < 1024 {
             self.window_samples.push(s.work_us);
         }
         self.win_max_work_us = self.win_max_work_us.max(s.work_us);
@@ -727,17 +747,22 @@ fn auto_2d_dims(virt_len: usize) -> (usize, usize) {
     if virt_len <= 1 {
         return (1, 1);
     }
-    let s = (virt_len as f64).sqrt() as usize;
+    let target = virt_len.min(TOTAL_LEDS);
+    let s = (target as f64).sqrt() as usize;
     let mut d = s.max(1);
     while d >= 2 {
-        if virt_len % d == 0 && (virt_len / d) <= d * 4 {
-            return (virt_len / d, d);
+        if target % d == 0 && (target / d) <= d * 4 {
+            return (target / d, d);
         }
         d -= 1;
     }
-    let cols = s.max(1);
-    let rows = (virt_len / cols).max(1);
-    (cols.max(rows), cols.min(rows))
+    for cols in (1..=s.max(1)).rev() {
+        let rows = target.div_ceil(cols).max(1);
+        if cols.saturating_mul(rows) <= TOTAL_LEDS {
+            return (cols.max(rows), cols.min(rows));
+        }
+    }
+    (target, 1)
 }
 
 /// Renders one complete frame into `physical_buf` with zero per-frame heap allocations.
@@ -786,6 +811,64 @@ pub fn render_frame_with_fx(
     gamma_lut: &[u16; 4096],
     default_palettes: &[Palette],
     particles: &mut ParticlePool,
+    fx_pool: Option<&mut SegFxPool>,
+    prev_frame: Option<&[[u8; 3]; TOTAL_LEDS]>,
+    logical_buf: &mut [[u8; 3]; TOTAL_LEDS],
+    particle_buf: &mut [[u8; 3]; TOTAL_LEDS],
+    physical_buf: &mut [u8; TOTAL_LEDS * 3],
+) -> (bool, Option<&'static str>) {
+    let mut scratch_pal = Palette {
+        id: usize::MAX,
+        name: String::new(),
+        stops: Vec::with_capacity(3),
+    };
+    let mut seg_meta = Vec::new();
+    let mut active_fx_ids = Vec::new();
+    let mut active_particle_ids = Vec::new();
+    let mut text_chars_cache = (String::new(), Vec::new());
+    render_frame_with_fx_inner(
+        cfg,
+        ledmap,
+        rt_chan,
+        audio_chan,
+        media,
+        frame_idx,
+        frame_idx,
+        false,
+        gamma_lut,
+        default_palettes,
+        &mut scratch_pal,
+        &mut seg_meta,
+        &mut active_fx_ids,
+        &mut active_particle_ids,
+        &mut text_chars_cache,
+        particles,
+        fx_pool,
+        prev_frame,
+        logical_buf,
+        particle_buf,
+        physical_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_with_fx_inner(
+    cfg: &EngineConfig,
+    ledmap: &LedMap,
+    rt_chan: Option<&RealtimeChannel>,
+    audio_chan: Option<&AudioChannel>,
+    media: Option<&TextMediaState>,
+    frame_idx: u64,
+    dither_frame_idx: u64,
+    skip_physical_flush: bool,
+    gamma_lut: &[u16; 4096],
+    default_palettes: &[Palette],
+    scratch_pal: &mut Palette,
+    seg_meta: &mut Vec<(u8, usize, usize)>,
+    active_fx_ids: &mut Vec<u8>,
+    active_particle_ids: &mut Vec<u8>,
+    text_chars_cache: &mut (String, Vec<char>),
+    particles: &mut ParticlePool,
     mut fx_pool: Option<&mut SegFxPool>,
     prev_frame: Option<&[[u8; 3]; TOTAL_LEDS]>,
     logical_buf: &mut [[u8; 3]; TOTAL_LEDS],
@@ -829,26 +912,68 @@ pub fn render_frame_with_fx(
         }
     };
 
+    let mut used_text_cache = false;
     if !rt_active && cfg.on {
-        let mut seg_meta = [(0u8, 0usize, 0usize); 64];
-        let seg_meta_len = cfg.segments.len().min(64);
-        for (mi, s) in cfg.segments.iter().take(seg_meta_len).enumerate() {
+        let mut seen_ids = [false; 256];
+        for s in &cfg.segments {
+            seen_ids[s.id.min(255)] = true;
+        }
+        let mut used_ids = [false; 256];
+        let mut next_free = 0usize;
+        seg_meta.clear();
+        active_fx_ids.clear();
+        active_particle_ids.clear();
+        for s in &cfg.segments {
+            let raw = s.id.min(255) as u8;
+            let pool_id = if !used_ids[raw as usize] {
+                used_ids[raw as usize] = true;
+                raw
+            } else {
+                while next_free < 256 && seen_ids[next_free] {
+                    next_free += 1;
+                }
+                if next_free < 256 {
+                    let id = next_free as u8;
+                    seen_ids[next_free] = true;
+                    used_ids[next_free] = true;
+                    next_free += 1;
+                    id
+                } else {
+                    raw
+                }
+            };
+            let s_start = s.start.min(TOTAL_LEDS);
             let s_end = s.start.saturating_add(s.len).min(TOTAL_LEDS);
-            seg_meta[mi] = (s.id.min(255) as u8, s.start.min(TOTAL_LEDS), s_end.saturating_sub(s.start));
+            seg_meta.push((pool_id, s_start, s_end.saturating_sub(s_start)));
+            if s.fx >= 255 {
+                active_fx_ids.push(pool_id);
+            } else if (39..=41).contains(&s.fx) {
+                active_particle_ids.push(pool_id);
+            }
+        }
+        if let Some(pool) = fx_pool.as_deref_mut() {
+            pool.retain_active_split(active_fx_ids, active_particle_ids);
         }
         let now_ms = (frame_idx.saturating_mul(1000) / TARGET_FPS) as u32;
         let copy_src: &[[u8; 3]] = prev_frame
             .map(|b| &b[..])
             .unwrap_or(&[][..]);
 
-        for seg in &cfg.segments {
+        for (seg_idx, seg) in cfg.segments.iter().enumerate() {
+            let pool_id = seg_meta[seg_idx].0;
             if !seg.on || seg.len == 0 {
                 continue;
             }
-            let palette = selectable_palette(seg.pal, &cfg.custom_palettes, default_palettes);
+            let palette = selectable_palette_cached(
+                seg.pal,
+                &cfg.custom_palettes,
+                default_palettes,
+                scratch_pal,
+            );
 
+            let seg_start = seg.start.min(TOTAL_LEDS);
             let seg_end = seg.start.saturating_add(seg.len).min(TOTAL_LEDS);
-            let actual_len = seg_end.saturating_sub(seg.start);
+            let actual_len = seg_end.saturating_sub(seg_start);
 
             let group = seg.grouping.clamp(1, TOTAL_LEDS);
             let spacing = seg.spacing.min(TOTAL_LEDS);
@@ -868,8 +993,8 @@ pub fn render_frame_with_fx(
                     let is_2d_mode = fx_non_ps_is_2d(seg.fx) || fx_ps_is_2d(seg.fx);
                     let (seg_is_2d, seg_w, seg_h, pix_len) = if is_2d_mode && ledmap.matrix_2d.enabled {
                         let w = ledmap.matrix_2d.width.clamp(1, TOTAL_LEDS);
-                        let h = ledmap.matrix_2d.height.clamp(1, TOTAL_LEDS);
-                        let pl = w.saturating_mul(h).min(TOTAL_LEDS).max(1);
+                        let h = ledmap.matrix_2d.height.clamp(1, (TOTAL_LEDS / w).max(1));
+                        let pl = (w * h).max(1);
                         (true, w, h, pl)
                     } else if is_2d_mode {
                         let (w, h) = auto_2d_dims(virt_len);
@@ -878,14 +1003,24 @@ pub fn render_frame_with_fx(
                         (false, virt_len, 1, virt_len)
                     };
 
-                    let state = pool.get_mut(seg.id.min(255) as u8);
+                    let state = pool.get_mut(pool_id);
                     state.prepare(seg.fx, pix_len, seg_w, seg_h);
-                    let should_step = state.call == 0
-                        || now_ms.wrapping_sub(state.last_run_ms) >= FRAMETIME_FIXED;
-                    if should_step {
+                    let elapsed = now_ms.wrapping_sub(state.last_run_ms);
+                    let is_init = state.call == 0 || elapsed > 250;
+                    let steps = if is_init {
+                        state.last_run_ms = now_ms;
+                        1u32
+                    } else {
+                        (elapsed / FRAMETIME_FIXED).min(6)
+                    };
+                    for _ in 0..steps {
+                        if !is_init {
+                            state.last_run_ms = state.last_run_ms.wrapping_add(FRAMETIME_FIXED);
+                        }
+                        let step_now_ms = state.last_run_ms;
                         let mut ctx = SegFxCtx {
                             state,
-                            seg_id: seg.id.min(255) as u8,
+                            seg_id: pool_id,
                             len: pix_len,
                             width: seg_w,
                             height: seg_h,
@@ -893,7 +1028,9 @@ pub fn render_frame_with_fx(
                             speed: seg.sx,
                             intensity: seg.ix,
                             palette_id: seg.pal,
-                            palette: &palette,
+                            palette,
+                            // Kept as WHITE because `mode_tricolor_chase` / `mode_tri_fade` expect a visible
+                            // 3rd color while `SegmentConfig::col` only stores 2 colors.
                             colors: [
                                 rgb_to_color(seg.col[0]),
                                 rgb_to_color(seg.col[1]),
@@ -907,21 +1044,23 @@ pub fn render_frame_with_fx(
                             o3: defaults.o3,
                             cct: 128,
                             offset: seg.offset,
-                            reverse: seg.reverse,
-                            now_ms,
+                            // Post-loop reverses `eff_idx`, so pass `false` here to avoid double-reversing.
+                            reverse: false,
+                            now_ms: step_now_ms,
                             frametime_ms: FRAMETIME_FIXED,
                             audio,
                             tz_offset_mins: cfg.tz_offset_mins,
                             media,
                             all_logical_prev: copy_src,
-                            all_segments_meta: &seg_meta[..seg_meta_len],
+                            all_segments_meta: &seg_meta[..],
                             palette_blend: 0,
                         };
                         let handled = run_fx_non_ps_mode(seg.fx, &mut ctx)
                             || run_fx_ps_mode(seg.fx, &mut ctx);
                         if handled {
                             ctx.state.call = ctx.state.call.wrapping_add(1);
-                            ctx.state.last_run_ms = now_ms;
+                        } else {
+                            break;
                         }
                     }
 
@@ -951,7 +1090,7 @@ pub fn render_frame_with_fx(
                             continue;
                         };
                         let px = color_to_rgb(state.pixels[pidx]);
-                        let target = seg.start + i;
+                        let target = seg_start.saturating_add(i);
                         logical_buf[target] = seg.blend.blend(logical_buf[target], px, seg.bri);
                     }
                 }
@@ -961,15 +1100,16 @@ pub fn render_frame_with_fx(
             if (39..=41).contains(&seg.fx) {
                 particle_buf[..virt_len].fill([0, 0, 0]);
                 let p_pool = if let Some(pool) = fx_pool.as_deref_mut() {
-                    pool.legacy_particles_mut(seg.id.min(255) as u8, seg.fx as u8, virt_len)
+                    pool.legacy_particles_mut(pool_id, seg.fx as u8, virt_len)
                 } else {
                     &mut *particles
                 };
-                p_pool.step(
+                p_pool.step_at_ms(
+                    now_ms,
                     virt_len,
                     seg.fx as u8,
                     seg.sx,
-                    &palette,
+                    palette,
                     &mut particle_buf[..virt_len],
                 );
                 for i in 0..actual_len {
@@ -983,14 +1123,55 @@ pub fn render_frame_with_fx(
                     if seg.mirror && eff_idx >= virt_len / 2 {
                         eff_idx = virt_len - 1 - eff_idx;
                     }
-                    let target = seg.start + i;
+                    let target = seg_start.saturating_add(i);
                     logical_buf[target] =
                         seg.blend.blend(logical_buf[target], particle_buf[eff_idx], seg.bri);
                 }
                 continue;
             }
 
-            let use_matrix = ledmap.matrix_2d.enabled || seg.fx == 42 || seg.fx == 43;
+            let use_matrix = ledmap.matrix_2d.enabled;
+            let matrix_dims = if use_matrix {
+                let w = ledmap.matrix_2d.width.clamp(1, TOTAL_LEDS);
+                let h = ledmap.matrix_2d.height.clamp(1, (TOTAL_LEDS / w).max(1));
+                (w, h)
+            } else {
+                (50, 44)
+            };
+            let text_use_cache = if seg.fx == 200 {
+                if let Some(m) = media {
+                    if !m.text.is_ascii() {
+                        used_text_cache = true;
+                        if text_chars_cache.0 != m.text {
+                            text_chars_cache.0.clear();
+                            text_chars_cache.0.push_str(&m.text);
+                            text_chars_cache.1.clear();
+                            text_chars_cache.1.extend(m.text.chars());
+                            if text_chars_cache.0.capacity()
+                                > text_chars_cache.0.len().saturating_mul(4).max(4096)
+                            {
+                                text_chars_cache
+                                    .0
+                                    .shrink_to(text_chars_cache.0.len().max(256));
+                            }
+                            if text_chars_cache.1.capacity()
+                                > text_chars_cache.1.len().saturating_mul(4).max(4096)
+                            {
+                                text_chars_cache
+                                    .1
+                                    .shrink_to(text_chars_cache.1.len().max(256));
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
             for i in 0..actual_len {
                 if stride > 1 && (i % stride) >= group {
@@ -1015,13 +1196,26 @@ pub fn render_frame_with_fx(
                 let px = if seg.fx == 200 {
                     let (mx, my) = matrix_xy.unwrap_or((eff_idx, 0));
                     media.map_or(seg.col[0], |m| {
-                        m.render_text_pixel(mx, my, frame_idx, seg.sx, seg.col[0], seg.col[1])
+                        if text_use_cache {
+                            m.render_text_pixel_cached(
+                                &text_chars_cache.1,
+                                mx,
+                                my,
+                                frame_idx,
+                                seg.sx,
+                                seg.col[0],
+                                seg.col[1],
+                            )
+                        } else {
+                            m.render_text_pixel(mx, my, frame_idx, seg.sx, seg.col[0], seg.col[1])
+                        }
                     })
                 } else if seg.fx == 201 {
-                    let (mx, my) = matrix_xy.unwrap_or((eff_idx % 8, eff_idx / 8));
+                    let gw = media.map(|m| m.gif.width).unwrap_or(8).max(1);
+                    let (mx, my) = matrix_xy.unwrap_or((eff_idx % gw, eff_idx / gw));
                     media.map_or(seg.col[0], |m| m.render_gif_pixel(mx, my, frame_idx))
                 } else {
-                    render_effect_pixel(
+                    render_effect_pixel_dims(
                         seg.fx,
                         eff_idx,
                         virt_len,
@@ -1030,16 +1224,29 @@ pub fn render_frame_with_fx(
                         seg.ix,
                         seg.col[0],
                         seg.col[1],
-                        &palette,
+                        palette,
                         matrix_xy,
+                        matrix_dims,
                         audio,
                     )
                 };
 
-                let target = seg.start + i;
+                let target = seg_start.saturating_add(i);
                 logical_buf[target] = seg.blend.blend(logical_buf[target], px, seg.bri);
             }
         }
+    }
+    if !used_text_cache
+        && (text_chars_cache.0.capacity() > 4096 || text_chars_cache.1.capacity() > 4096)
+    {
+        text_chars_cache.0.clear();
+        text_chars_cache.0.shrink_to_fit();
+        text_chars_cache.1.clear();
+        text_chars_cache.1.shrink_to_fit();
+    }
+
+    if skip_physical_flush {
+        return (rt_active, rt_proto);
     }
 
     let bright_scale = if cfg.on { (cfg.bri as u32 * 4095) / 255 } else { 0 };
@@ -1047,26 +1254,32 @@ pub fn render_frame_with_fx(
     // at lower FPS use static round-to-nearest (+8) so dimmed colors never shimmer/flicker.
     let eff_fps = cfg.target_fps.clamp(10, cfg.max_fps.clamp(10, 1000));
     let dither = if eff_fps >= 200 {
-        DITHER_BAYER16[(frame_idx & 0x0F) as usize]
+        DITHER_BAYER16[(dither_frame_idx & 0x0F) as usize]
     } else {
         8
     };
+    let total_physical = total_physical_leds(cfg);
 
     for (logical_idx, rgb) in logical_buf.iter().enumerate() {
-        let Some(phys_idx) = ledmap.resolve(logical_idx, TOTAL_LEDS) else {
+        let primary = ledmap.resolve(logical_idx, total_physical);
+        let extra = ledmap.clones.get(logical_idx).filter(|c| !c.is_empty());
+        if primary.is_none() && extra.is_none() {
             continue;
-        };
-        let base = phys_idx * 3;
+        }
         let mut out_rgb = [0u8; 3];
         for c in 0..3 {
             let lut_idx = ((rgb[c] as u32 * bright_scale) / 255).min(4095) as usize;
             let fixed = gamma_lut[lut_idx];
-            let v = ((fixed + dither) >> 4).min(255) as u8;
-            out_rgb[c] = v;
-            physical_buf[base + c] = v;
+            out_rgb[c] = ((fixed + dither) >> 4).min(255) as u8;
         }
-        if let Some(extra) = ledmap.clones.get(logical_idx) {
-            for &c_phys in extra {
+        if let Some(phys_idx) = primary {
+            let base = phys_idx * 3;
+            physical_buf[base] = out_rgb[0];
+            physical_buf[base + 1] = out_rgb[1];
+            physical_buf[base + 2] = out_rgb[2];
+        }
+        if let Some(clones) = extra {
+            for &c_phys in clones {
                 if c_phys < TOTAL_LEDS {
                     let cb = c_phys * 3;
                     physical_buf[cb] = out_rgb[0];
@@ -1087,7 +1300,7 @@ pub fn render_frame_with_fx(
 fn flush_physical_post_process(cfg: &EngineConfig, physical_buf: &mut [u8; TOTAL_LEDS * 3]) {
     let mut offset_leds = 0usize;
     for out in &cfg.outputs {
-        let end_leds = (offset_leds + out.led_count).min(TOTAL_LEDS);
+        let end_leds = offset_leds.saturating_add(out.led_count).min(TOTAL_LEDS);
         if end_leds > offset_leds {
             let slice = &mut physical_buf[offset_leds * 3..end_leds * 3];
             apply_abl(slice, out.abl_max_ma, out.ma_per_channel);
@@ -1097,22 +1310,23 @@ fn flush_physical_post_process(cfg: &EngineConfig, physical_buf: &mut [u8; TOTAL
 
     // Per-PSU group ABL aggregation (prevents overloading shared 5V power supplies)
     if !cfg.psu_limits_ma.is_empty() {
-        let mut group_ma: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut group_ma = [0u64; 256];
         let mut off = 0usize;
         for out in &cfg.outputs {
-            let end = (off + out.led_count).min(TOTAL_LEDS);
+            let end = off.saturating_add(out.led_count).min(TOTAL_LEDS);
             if end > off {
                 let ma = estimate_ma(&physical_buf[off * 3..end * 3], out.ma_per_channel);
-                *group_ma.entry(out.psu_group).or_insert(0) += ma;
+                group_ma[out.psu_group as usize] =
+                    group_ma[out.psu_group as usize].saturating_add(ma);
             }
             off = end;
         }
         let mut off = 0usize;
         for out in &cfg.outputs {
-            let end = (off + out.led_count).min(TOTAL_LEDS);
+            let end = off.saturating_add(out.led_count).min(TOTAL_LEDS);
             if end > off {
                 if let Some(&limit) = cfg.psu_limits_ma.get(&out.psu_group) {
-                    let total = group_ma.get(&out.psu_group).copied().unwrap_or(0);
+                    let total = group_ma[out.psu_group as usize];
                     if limit > 0 && total > limit as u64 {
                         let scale = (limit as u64 * 256) / total;
                         scale_rgb(&mut physical_buf[off * 3..end * 3], scale);
@@ -1125,7 +1339,7 @@ fn flush_physical_post_process(cfg: &EngineConfig, physical_buf: &mut [u8; TOTAL
 
     let mut offset_leds = 0usize;
     for out in &cfg.outputs {
-        let end_leds = (offset_leds + out.led_count).min(TOTAL_LEDS);
+        let end_leds = offset_leds.saturating_add(out.led_count).min(TOTAL_LEDS);
         if end_leds > offset_leds {
             out.color_order
                 .apply_slice(&mut physical_buf[offset_leds * 3..end_leds * 3]);
@@ -1167,6 +1381,56 @@ fn configure_realtime_thread() {
 #[cfg(not(target_os = "linux"))]
 fn configure_realtime_thread() {}
 
+fn only_bri_changed(prev: &EngineConfig, curr: &EngineConfig) -> bool {
+    prev.on == curr.on
+        && prev.bri != curr.bri
+        && prev.target_fps == curr.target_fps
+        && prev.transition_style == curr.transition_style
+        && prev.psu_limits_ma == curr.psu_limits_ma
+        && prev.outputs.len() == curr.outputs.len()
+        && prev.outputs.iter().zip(curr.outputs.iter()).all(|(a, b)| {
+            a.name == b.name
+                && a.addr == b.addr
+                && a.led_count == b.led_count
+                && a.pins == b.pins
+                && a.leds_per_pin == b.leds_per_pin
+                && a.pin_lengths == b.pin_lengths
+                && a.color_order == b.color_order
+                && a.abl_max_ma == b.abl_max_ma
+                && a.ma_per_channel == b.ma_per_channel
+                && a.psu_group == b.psu_group
+        })
+        && prev.custom_palettes.len() == curr.custom_palettes.len()
+        && prev
+            .custom_palettes
+            .iter()
+            .zip(curr.custom_palettes.iter())
+            .all(|(a, b)| a.id == b.id && a.name == b.name && a.stops == b.stops)
+        && prev.segments.len() == curr.segments.len()
+        && prev
+            .segments
+            .iter()
+            .zip(curr.segments.iter())
+            .all(|(a, b)| {
+                a.id == b.id
+                    && a.start == b.start
+                    && a.len == b.len
+                    && a.offset == b.offset
+                    && a.grouping == b.grouping
+                    && a.spacing == b.spacing
+                    && a.reverse == b.reverse
+                    && a.mirror == b.mirror
+                    && a.on == b.on
+                    && a.bri == b.bri
+                    && a.col == b.col
+                    && a.fx == b.fx
+                    && a.sx == b.sx
+                    && a.ix == b.ix
+                    && a.pal == b.pal
+                    && a.blend == b.blend
+            })
+}
+
 pub fn run_render_loop(
     config_store: Arc<ArcSwap<EngineConfig>>,
     ledmap_store: Arc<ArcSwap<LedMap>>,
@@ -1183,6 +1447,11 @@ pub fn run_render_loop(
     let mut sender = DdpSender::new().expect("Failed to bind DDP UDP socket");
     let gamma_lut = build_gamma_lut();
     let default_palettes = builtin_palettes();
+    let mut scratch_pal = Palette {
+        id: usize::MAX,
+        name: String::new(),
+        stops: Vec::with_capacity(3),
+    };
 
     let mut prev_logical_buf: Box<[[u8; 3]; TOTAL_LEDS]> =
         vec![[0u8; 3]; TOTAL_LEDS].into_boxed_slice().try_into().unwrap();
@@ -1192,33 +1461,46 @@ pub fn run_render_loop(
         vec![[0u8; 3]; TOTAL_LEDS].into_boxed_slice().try_into().unwrap();
     let mut physical_buf: Box<[u8; TOTAL_LEDS * 3]> =
         vec![0u8; TOTAL_LEDS * 3].into_boxed_slice().try_into().unwrap();
+    let mut prev_cfg = config_store.load_full();
+    let mut cached_out_addrs: Vec<Option<SocketAddr>> = prev_cfg
+        .outputs
+        .iter()
+        .map(|o| o.addr.parse::<SocketAddr>().ok())
+        .collect();
     let mut prev_active_len: usize = 0;
-    let mut prev_eff_bri: u8 = {
-        let c = config_store.load();
-        if c.on { c.bri } else { 0 }
-    };
+    let mut prev_eff_bri: u8 = if prev_cfg.on { prev_cfg.bri } else { 0 };
     let mut last_eff_bri: u8 = prev_eff_bri;
     let mut particles = ParticlePool::default();
     let mut fx_pool = SegFxPool::default();
+    let mut seg_meta: Vec<(u8, usize, usize)> = Vec::new();
+    let mut active_fx_ids: Vec<u8> = Vec::new();
+    let mut active_particle_ids: Vec<u8> = Vec::new();
+    let mut text_chars_cache: (String, Vec<char>) = (String::new(), Vec::new());
+    let mut heap_targets: Vec<(SocketAddr, &'static [u8])> = Vec::new();
+    let mut preview_pool: Vec<Arc<Vec<u8>>> = Vec::with_capacity(3);
+    let mut raw_sum_per_out: Vec<u64> = Vec::new();
+    let mut out_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut prev_power_outputs: Vec<PowerOutputStat> = Vec::new();
     let mut copy_snapshot: Box<[[u8; 3]; TOTAL_LEDS]> =
         vec![[0u8; 3]; TOTAL_LEDS].into_boxed_slice().try_into().unwrap();
     let mut locked_mask: Vec<bool> = Vec::new();
     let mut saved_locked: Vec<(usize, [u8; 3])> = Vec::new();
     let mut saved_logical: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut power_counted: Vec<bool> = vec![false; TOTAL_LEDS];
 
     let loop_start = Instant::now();
     let mut frame_idx: u64 = 0;
     let mut next_tick = Instant::now();
     let mut fps_timer = Instant::now();
+    let mut preview_timer = Instant::now();
     let mut fps_frames = 0u64;
     let mut prev_frame_start: Option<Instant> = None;
-    let mut last_cfg_ptr = Arc::as_ptr(&config_store.load());
-    let mut last_target_fps: u32 = {
-        let c = config_store.load();
-        c.target_fps.clamp(10, c.max_fps.clamp(10, 1000))
-    };
-    let mut trans_frame: u64 = 0;
-    let mut trans_total_frames: u64 = 0;
+    let mut last_cfg_ptr = Arc::as_ptr(&prev_cfg);
+    let mut last_target_fps: u32 = prev_cfg.target_fps.clamp(10, prev_cfg.max_fps.clamp(10, 1000));
+    let mut trans_start: Option<Instant> = None;
+    let mut trans_duration_ms: u64 = 0;
+    let mut trans_power_toggle = false;
+    let mut was_test_active = false;
     let mut off_flush_frames: u8 = 5;
     let mut lag_mon = LagMonitor::new();
 
@@ -1232,6 +1514,8 @@ pub fn run_render_loop(
         let cfg = config_store.load();
         let ledmap = ledmap_store.load();
         let media = media_store.load();
+        let active_test = test_override.load();
+        let is_test_now = active_test.is_some();
 
         let max_fps = cfg.max_fps.clamp(10, 1000);
         let target_fps = cfg.target_fps.clamp(10, max_fps);
@@ -1240,6 +1524,7 @@ pub fn run_render_loop(
             fps_frames = 0;
             fps_timer = Instant::now();
             next_tick = Instant::now();
+            prev_frame_start = None;
             lag_mon.reset_window();
         }
         let fps = target_fps as u64;
@@ -1250,27 +1535,54 @@ pub fn run_render_loop(
         let cfg_changed = curr_ptr != last_cfg_ptr;
         if cfg_changed {
             last_cfg_ptr = curr_ptr;
-            prev_active_len = prev_logical_buf
-                .iter()
-                .rposition(|px| *px != [0, 0, 0])
-                .map(|i| i + 1)
-                .unwrap_or(0)
-                .max(
-                    logical_buf
-                        .iter()
-                        .rposition(|px| *px != [0, 0, 0])
-                        .map(|i| i + 1)
-                        .unwrap_or(0),
-                );
-            *prev_logical_buf = *logical_buf;
-            prev_eff_bri = last_eff_bri;
-            trans_frame = 0;
-            let t_ms = cfg.transition_override_ms.unwrap_or(cfg.transition_ms) as u64;
-            trans_total_frames = ((t_ms * fps) / 1000).max(1);
+            cached_out_addrs.clear();
+            cached_out_addrs.extend(cfg.outputs.iter().map(|o| o.addr.parse::<SocketAddr>().ok()));
+
+            if is_test_now || was_test_active {
+                // Never snapshot raw un-gamma'd test colors into prev_logical_buf.
+                trans_start = None;
+                trans_duration_ms = 0;
+                trans_power_toggle = false;
+            } else {
+                let nl_bri_only = (cfg.nightlight.on || prev_cfg.nightlight.on)
+                    && only_bri_changed(&prev_cfg, &cfg);
+                if !nl_bri_only {
+                    let t_ms = cfg.transition_override_ms.unwrap_or(cfg.transition_ms) as u64;
+                    if t_ms == 0 {
+                        trans_start = None;
+                        trans_duration_ms = 0;
+                        trans_power_toggle = false;
+                    } else {
+                        prev_active_len = prev_logical_buf
+                            .iter()
+                            .rposition(|px| *px != [0, 0, 0])
+                            .map(|i| i + 1)
+                            .unwrap_or(0)
+                            .max(
+                                logical_buf
+                                    .iter()
+                                    .rposition(|px| *px != [0, 0, 0])
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0),
+                            );
+                        *prev_logical_buf = *logical_buf;
+                        prev_eff_bri = last_eff_bri;
+                        trans_power_toggle =
+                            (prev_cfg.on != cfg.on) || (!cfg.on && trans_power_toggle);
+                        trans_start = Some(frame_start);
+                        trans_duration_ms = t_ms;
+                    }
+                }
+            }
+            prev_cfg = Arc::clone(&cfg);
+        } else if was_test_active && !is_test_now {
+            trans_start = None;
+            trans_duration_ms = 0;
+            trans_power_toggle = false;
         }
 
+        let total_physical = total_physical_leds(&cfg);
         let t_render = Instant::now();
-        let active_test = test_override.load();
         let (rt_active, rt_proto, in_transition, test_active) =
             if let Some(ref ov) = **active_test {
                 // Exception: Pico Fleet `Blink` intentionally blinks ALL pins on the target Pico
@@ -1290,18 +1602,26 @@ pub fn run_render_loop(
                     let anim_frame =
                         (loop_start.elapsed().as_micros() * TARGET_FPS as u128 / 1_000_000) as u64;
                     let has_copy = cfg.segments.iter().any(|s| s.on && s.fx == 287);
-                    if has_copy {
+                    // Skip overwriting copy_snapshot with raw un-gamma'd test colors.
+                    if has_copy && !was_test_active {
                         *copy_snapshot = *logical_buf;
                     }
-                    render_frame_with_fx(
+                    render_frame_with_fx_inner(
                         &cfg,
                         &ledmap,
                         Some(&rt_chan),
                         Some(&audio_chan),
                         Some(&media),
                         anim_frame,
+                        frame_idx,
+                        false,
                         &gamma_lut,
                         &default_palettes,
+                        &mut scratch_pal,
+                        &mut seg_meta,
+                        &mut active_fx_ids,
+                        &mut active_particle_ids,
+                        &mut text_chars_cache,
                         &mut particles,
                         Some(&mut fx_pool),
                         if has_copy { Some(&*copy_snapshot) } else { None },
@@ -1353,18 +1673,44 @@ pub fn run_render_loop(
                 let anim_frame =
                     (loop_start.elapsed().as_micros() * TARGET_FPS as u128 / 1_000_000) as u64;
                 let has_copy = cfg.segments.iter().any(|s| s.on && s.fx == 287);
-                if has_copy {
+                if has_copy && !was_test_active {
                     *copy_snapshot = *logical_buf;
                 }
-                let (rta, rtp) = render_frame_with_fx(
+                let trans_prog: Option<u16> = if let Some(t0) = trans_start {
+                    if trans_duration_ms == 0 {
+                        trans_start = None;
+                        trans_power_toggle = false;
+                        None
+                    } else {
+                        let elapsed_ms =
+                            frame_start.saturating_duration_since(t0).as_millis() as u64;
+                        if elapsed_ms >= trans_duration_ms {
+                            trans_start = None;
+                            trans_power_toggle = false;
+                            None
+                        } else {
+                            Some(((elapsed_ms.saturating_mul(256)) / trans_duration_ms) as u16)
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (rta, rtp) = render_frame_with_fx_inner(
                     &cfg,
                     &ledmap,
                     Some(&rt_chan),
                     Some(&audio_chan),
                     Some(&media),
                     anim_frame,
+                    frame_idx,
+                    trans_prog.is_some(),
                     &gamma_lut,
                     &default_palettes,
+                    &mut scratch_pal,
+                    &mut seg_meta,
+                    &mut active_fx_ids,
+                    &mut active_particle_ids,
+                    &mut text_chars_cache,
                     &mut particles,
                     Some(&mut fx_pool),
                     if has_copy { Some(&*copy_snapshot) } else { None },
@@ -1373,9 +1719,8 @@ pub fn run_render_loop(
                     &mut physical_buf,
                 );
 
-                let in_trans = trans_frame < trans_total_frames;
                 let curr_eff_bri = if cfg.on { cfg.bri } else { 0 };
-                if in_trans {
+                if let Some(prog) = trans_prog {
                     let active_len = cfg
                         .segments
                         .iter()
@@ -1384,43 +1729,51 @@ pub fn run_render_loop(
                         .unwrap_or(0)
                         .max(prev_active_len)
                         .min(TOTAL_LEDS);
-                    let prog = ((trans_frame * 256) / trans_total_frames) as u16;
-                    apply_transition_len(
-                        &prev_logical_buf,
-                        &mut logical_buf,
-                        active_len,
-                        prog,
-                        cfg.transition_style,
-                    );
-                    // Re-flush full un-swizzled RGB buffer so non-active realtime pixels are never double-swizzled
+                    if trans_power_toggle {
+                        // Power toggle fade: preserve RGB and ramp `eff_bri` linearly (no double-fade).
+                        if !cfg.on {
+                            let n = prev_active_len.min(TOTAL_LEDS);
+                            logical_buf[..n].copy_from_slice(&prev_logical_buf[..n]);
+                        }
+                    } else {
+                        apply_transition_len(
+                            &prev_logical_buf,
+                            &mut logical_buf,
+                            active_len,
+                            prog,
+                            cfg.transition_style,
+                        );
+                    }
                     let eff_bri = ((prev_eff_bri as u32 * (256 - prog as u32))
                         + (curr_eff_bri as u32 * prog as u32))
                         >> 8;
                     let bright_scale = (eff_bri * 4095) / 255;
                     let dither = if target_fps >= 200 {
-                        DITHER_BAYER16[(anim_frame & 0x0F) as usize]
+                        DITHER_BAYER16[(frame_idx & 0x0F) as usize]
                     } else {
                         8
                     };
                     let flush_len = if rta { TOTAL_LEDS } else { active_len };
-                    if !rta {
-                        physical_buf.fill(0);
-                    }
                     for logical_idx in 0..flush_len {
-                        let Some(phys_idx) = ledmap.resolve(logical_idx, TOTAL_LEDS) else {
+                        let primary = ledmap.resolve(logical_idx, total_physical);
+                        let extra = ledmap.clones.get(logical_idx).filter(|c| !c.is_empty());
+                        if primary.is_none() && extra.is_none() {
                             continue;
-                        };
+                        }
                         let rgb = logical_buf[logical_idx];
-                        let base = phys_idx * 3;
                         let mut out_rgb = [0u8; 3];
                         for c in 0..3 {
                             let lut_idx = ((rgb[c] as u32 * bright_scale) / 255).min(4095) as usize;
-                            let v = ((gamma_lut[lut_idx] + dither) >> 4).min(255) as u8;
-                            out_rgb[c] = v;
-                            physical_buf[base + c] = v;
+                            out_rgb[c] = ((gamma_lut[lut_idx] + dither) >> 4).min(255) as u8;
                         }
-                        if let Some(extra) = ledmap.clones.get(logical_idx) {
-                            for &c_phys in extra {
+                        if let Some(phys_idx) = primary {
+                            let base = phys_idx * 3;
+                            physical_buf[base] = out_rgb[0];
+                            physical_buf[base + 1] = out_rgb[1];
+                            physical_buf[base + 2] = out_rgb[2];
+                        }
+                        if let Some(clones) = extra {
+                            for &c_phys in clones {
                                 if c_phys < TOTAL_LEDS {
                                     let cb = c_phys * 3;
                                     physical_buf[cb] = out_rgb[0];
@@ -1432,12 +1785,13 @@ pub fn run_render_loop(
                     }
                     flush_physical_post_process(&cfg, &mut physical_buf);
                     last_eff_bri = eff_bri as u8;
-                    trans_frame += 1;
+                    (rta, rtp, true, false)
                 } else {
                     last_eff_bri = curr_eff_bri;
+                    (rta, rtp, false, false)
                 }
-                (rta, rtp, in_trans, false)
             };
+        was_test_active = test_active;
         let render_us = t_render.elapsed().as_micros() as u64;
 
         // Interleaved dual-Pico DDP dispatch; supports standby mode (ddp_enabled=false) & power-off pause
@@ -1455,10 +1809,17 @@ pub fn run_render_loop(
         };
         if should_send {
             let ps = pico_status.load();
-            let mut targets: Vec<(SocketAddr, &[u8])> = Vec::with_capacity(cfg.outputs.len());
+            let dummy_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+            let mut stack_targets: [(SocketAddr, &[u8]); 16] = [(dummy_addr, &[]); 16];
+            let mut stack_len = 0usize;
+            heap_targets.clear();
+            let use_heap = cfg.outputs.len() > stack_targets.len();
+            if use_heap && heap_targets.capacity() < cfg.outputs.len() {
+                heap_targets.reserve(cfg.outputs.len());
+            }
             let mut offset_leds = 0usize;
             for (idx, out) in cfg.outputs.iter().enumerate() {
-                let end_leds = (offset_leds + out.led_count).min(TOTAL_LEDS);
+                let end_leds = offset_leds.saturating_add(out.led_count).min(TOTAL_LEDS);
                 let skip_offline = ps.checked_epoch_ms > 0
                     && ps
                         .nodes
@@ -1467,24 +1828,40 @@ pub fn run_render_loop(
                         .map(|n| !n.online || n.ip_conflict)
                         .unwrap_or(false);
                 if end_leds > offset_leds && !skip_offline {
-                    if let Ok(addr) = out.addr.parse::<SocketAddr>() {
-                        targets.push((addr, &physical_buf[offset_leds * 3..end_leds * 3]));
+                    if let Some(addr) = cached_out_addrs.get(idx).copied().flatten() {
+                        let slice = &physical_buf[offset_leds * 3..end_leds * 3];
+                        if use_heap {
+                            // SAFETY: `physical_buf` is not mutated during this block, and
+                            // `heap_targets` is cleared immediately after `send_frames_interleaved`.
+                            let static_slice: &'static [u8] =
+                                unsafe { std::slice::from_raw_parts(slice.as_ptr(), slice.len()) };
+                            heap_targets.push((addr, static_slice));
+                        } else {
+                            stack_targets[stack_len] = (addr, slice);
+                            stack_len += 1;
+                        }
                     }
                 }
                 offset_leds = end_leds;
             }
-            let _ = sender.send_frames_interleaved(&targets);
+            if use_heap {
+                let _ = sender.send_frames_interleaved(&heap_targets);
+                heap_targets.clear();
+            } else {
+                let _ = sender.send_frames_interleaved(&stack_targets[..stack_len]);
+            }
         }
         let udp_us = t_udp.elapsed().as_micros() as u64;
 
         // Publish ~30 FPS pre-gamma preview snapshot for Web UI sRGB <canvas>
-        let preview_us = if frame_idx % 13 == 0 {
+        // (wall-clock gated so preview stays smooth at 60 FPS and doesn't spin faster at 400+ FPS)
+        let preview_us = if preview_timer.elapsed() >= Duration::from_millis(33) {
+            preview_timer = Instant::now();
             let t_prev = Instant::now();
             let preview_leds = cfg
                 .outputs
                 .iter()
-                .map(|o| o.led_count)
-                .sum::<usize>()
+                .fold(0usize, |a, o| a.saturating_add(o.led_count))
                 .max(
                     cfg.segments
                         .iter()
@@ -1493,11 +1870,25 @@ pub fn run_render_loop(
                         .unwrap_or(0),
                 )
                 .min(TOTAL_LEDS);
-            let mut flat = Vec::with_capacity(preview_leds * 3);
-            for px in &logical_buf[..preview_leds] {
-                flat.extend_from_slice(px);
+            let mut next_arc = preview_pool
+                .iter()
+                .position(|a| Arc::strong_count(a) == 1 && Arc::weak_count(a) == 0)
+                .map(|i| preview_pool.swap_remove(i))
+                .unwrap_or_else(|| Arc::new(Vec::with_capacity(preview_leds * 3)));
+            if let Some(flat) = Arc::get_mut(&mut next_arc) {
+                flat.clear();
+                let needed = preview_leds * 3;
+                if flat.capacity() < needed {
+                    flat.reserve(needed);
+                }
+                for px in &logical_buf[..preview_leds] {
+                    flat.extend_from_slice(px);
+                }
             }
-            preview_rgb.store(Arc::new(flat));
+            let prev_arc = preview_rgb.swap(next_arc);
+            if preview_pool.len() < 3 {
+                preview_pool.push(prev_arc);
+            }
             t_prev.elapsed().as_micros() as u64
         } else {
             0
@@ -1567,20 +1958,29 @@ pub fn run_render_loop(
                 abl_scale_pct: 100,
                 ..Default::default()
             };
-            let bright_scale = if cfg.on { (cfg.bri as u32 * 4095) / 255 } else { 0 };
-            let mut raw_sum_per_out: Vec<u64> = vec![0u64; cfg.outputs.len()];
+            let bright_scale = if cfg.on || in_transition {
+                (last_eff_bri as u32 * 4095) / 255
+            } else {
+                0
+            };
+            raw_sum_per_out.clear();
+            raw_sum_per_out.resize(cfg.outputs.len(), 0);
             // Build output boundary ranges [start, end)
-            let mut out_ranges: Vec<(usize, usize)> = Vec::with_capacity(cfg.outputs.len());
+            out_ranges.clear();
+            if out_ranges.capacity() < cfg.outputs.len() {
+                out_ranges.reserve(cfg.outputs.len());
+            }
             let mut off_leds = 0usize;
             for out in &cfg.outputs {
-                let end_leds = (off_leds + out.led_count).min(TOTAL_LEDS);
+                let end_leds = off_leds.saturating_add(out.led_count).min(TOTAL_LEDS);
                 out_ranges.push((off_leds, end_leds));
                 off_leds = end_leds;
             }
             let find_out_idx = |phys: usize| -> Option<usize> {
                 out_ranges.iter().position(|&(s, e)| phys >= s && phys < e)
             };
-            if cfg.on {
+            if !test_active && last_eff_bri > 0 && (cfg.on || in_transition) {
+                power_counted.fill(false);
                 for (li, rgb) in logical_buf.iter().enumerate() {
                     if *rgb == [0, 0, 0] {
                         continue;
@@ -1590,20 +1990,31 @@ pub fn run_render_loop(
                         let lut_idx = ((ch as u32 * bright_scale) / 255).min(4095) as usize;
                         px_sum += ((gamma_lut[lut_idx] + 8) >> 4).min(255) as u64;
                     }
-                    if let Some(phys) = ledmap.resolve(li, TOTAL_LEDS) {
-                        if let Some(oi) = find_out_idx(phys) {
-                            raw_sum_per_out[oi] += px_sum;
+                    if let Some(phys) = ledmap.resolve(li, total_physical) {
+                        if phys < TOTAL_LEDS && !power_counted[phys] {
+                            power_counted[phys] = true;
+                            if let Some(oi) = find_out_idx(phys) {
+                                raw_sum_per_out[oi] += px_sum;
+                            }
                         }
                     }
                     if let Some(extra) = ledmap.clones.get(li) {
                         for &c_phys in extra {
-                            if let Some(oi) = find_out_idx(c_phys) {
-                                raw_sum_per_out[oi] += px_sum;
+                            if c_phys < TOTAL_LEDS && !power_counted[c_phys] {
+                                power_counted[c_phys] = true;
+                                if let Some(oi) = find_out_idx(c_phys) {
+                                    raw_sum_per_out[oi] += px_sum;
+                                }
                             }
                         }
                     }
                 }
             }
+            let mut outputs_buf = std::mem::take(&mut prev_power_outputs);
+            outputs_buf.truncate(cfg.outputs.len());
+            let mut group_seen = [false; 256];
+            let mut group_out_limit = [0u64; 256];
+            let mut group_has_unlimited = [false; 256];
             for (oi, out) in cfg.outputs.iter().enumerate() {
                 let (s, e) = out_ranges[oi];
                 let post_ma = if e > s {
@@ -1614,21 +2025,51 @@ pub fn run_render_loop(
                 let raw_ma = (raw_sum_per_out[oi] * out.ma_per_channel as u64) / 255;
                 power_tel.raw_ma += raw_ma;
                 power_tel.estimated_ma += post_ma;
-                power_tel.limit_ma += out.abl_max_ma as u64;
-                power_tel.outputs.push(PowerOutputStat {
-                    name: out.name.clone(),
-                    ma: post_ma,
-                    limit_ma: out.abl_max_ma,
-                    psu_group: out.psu_group,
-                });
-            }
-            if !cfg.psu_limits_ma.is_empty() {
-                let psu_sum: u64 = cfg.psu_limits_ma.values().map(|&v| v as u64).sum();
-                if power_tel.limit_ma == 0 || (psu_sum > 0 && psu_sum < power_tel.limit_ma) {
-                    power_tel.limit_ma = psu_sum;
+                let g = out.psu_group as usize;
+                group_seen[g] = true;
+                if out.abl_max_ma > 0 {
+                    group_out_limit[g] = group_out_limit[g].saturating_add(out.abl_max_ma as u64);
+                } else {
+                    group_has_unlimited[g] = true;
+                }
+                if let Some(slot) = outputs_buf.get_mut(oi) {
+                    if slot.name != out.name {
+                        slot.name.clear();
+                        slot.name.push_str(&out.name);
+                    }
+                    slot.ma = post_ma;
+                    slot.limit_ma = out.abl_max_ma;
+                    slot.psu_group = out.psu_group;
+                } else {
+                    outputs_buf.push(PowerOutputStat {
+                        name: out.name.clone(),
+                        ma: post_ma,
+                        limit_ma: out.abl_max_ma,
+                        psu_group: out.psu_group,
+                    });
                 }
             }
-            if power_tel.raw_ma > 0 && power_tel.estimated_ma + 50 < power_tel.raw_ma {
+            power_tel.outputs = outputs_buf;
+            let mut total_limit = 0u64;
+            for g in 0..256 {
+                if !group_seen[g] {
+                    continue;
+                }
+                let psu_cap = cfg.psu_limits_ma.get(&(g as u8)).copied().unwrap_or(0) as u64;
+                let out_cap = group_out_limit[g];
+                let g_cap = if psu_cap > 0 {
+                    if !group_has_unlimited[g] && out_cap > 0 {
+                        psu_cap.min(out_cap)
+                    } else {
+                        psu_cap
+                    }
+                } else {
+                    out_cap
+                };
+                total_limit = total_limit.saturating_add(g_cap);
+            }
+            power_tel.limit_ma = total_limit;
+            if !test_active && power_tel.raw_ma > 0 && power_tel.estimated_ma + 50 < power_tel.raw_ma {
                 let any_limit = cfg.outputs.iter().any(|o| o.abl_max_ma > 0)
                     || cfg.psu_limits_ma.values().any(|&v| v > 0);
                 if any_limit {
@@ -1647,8 +2088,10 @@ pub fn run_render_loop(
                 t.last_sched_overshoot_us = max_sched_us;
                 t.realtime_active = rt_active;
                 t.realtime_proto = rt_proto;
-                t.power = power_tel;
+                prev_power_outputs = std::mem::replace(&mut t.power, power_tel).outputs;
                 lag_mon.flush_into(&mut t.lag_log);
+            } else {
+                prev_power_outputs = power_tel.outputs;
             }
             fps_frames = 0;
             fps_timer = Instant::now();
@@ -2208,5 +2651,124 @@ mod tests {
         pool.legacy_particles_mut(0, 40, 30).step(30, 40, 128, &pal[0], &mut out_a);
         let rng_b_after = pool.legacy_particles_mut(1, 41, 30).rng_state;
         assert_eq!(rng_b_before, rng_b_after);
+    }
+
+    #[test]
+    fn effects_speed_is_identical_at_60_and_400_fps() {
+        let gamma_lut = build_gamma_lut();
+        let default_palettes = builtin_palettes();
+
+        let simulate = |fx: usize, fps: u64, duration_s: u64| -> (Vec<[u8; 3]>, u32, u32) {
+            let mut cfg = EngineConfig::default();
+            cfg.target_fps = fps as u32;
+            cfg.max_fps = fps.max(400) as u32;
+            cfg.bri = 255;
+            cfg.segments.truncate(1);
+            cfg.segments[0].id = 0;
+            cfg.segments[0].start = 0;
+            cfg.segments[0].len = 60;
+            cfg.segments[0].on = true;
+            cfg.segments[0].bri = 255;
+            cfg.segments[0].fx = fx;
+            cfg.segments[0].sx = 128;
+            cfg.segments[0].ix = 128;
+            cfg.segments[0].pal = 1;
+            let ledmap = LedMap::default();
+            let mut logical = [[0u8; 3]; TOTAL_LEDS];
+            let mut particle_buf = [[0u8; 3]; TOTAL_LEDS];
+            let mut phys = [0u8; TOTAL_LEDS * 3];
+            let mut particles = ParticlePool::default();
+            let mut fx_pool = SegFxPool::default();
+
+            let total_frames = fps * duration_s;
+            for f in 0..=total_frames {
+                let elapsed_us = (f as u128 * 1_000_000) / fps as u128;
+                let anim_frame = (elapsed_us * TARGET_FPS as u128 / 1_000_000) as u64;
+                render_frame_with_fx(
+                    &cfg,
+                    &ledmap,
+                    None,
+                    None,
+                    None,
+                    anim_frame,
+                    &gamma_lut,
+                    &default_palettes,
+                    &mut particles,
+                    Some(&mut fx_pool),
+                    None,
+                    &mut logical,
+                    &mut particle_buf,
+                    &mut phys,
+                );
+            }
+            let calls = fx_pool.get_mut(0).call;
+            let legacy_rng = if (39..=41).contains(&fx) {
+                fx_pool.legacy_particles_mut(0, fx as u8, 60).rng_state
+            } else {
+                0
+            };
+            (logical[..60].to_vec(), calls, legacy_rng)
+        };
+
+        for fx in [2usize, 12, 39, 40, 41, 255, 256, 308, 310] {
+            let (px_60, calls_60, rng_60) = simulate(fx, 60, 2);
+            let (px_400, calls_400, rng_400) = simulate(fx, 400, 2);
+            let (px_500, calls_500, rng_500) = simulate(fx, 500, 2);
+            assert_eq!(calls_60, calls_400, "fx {fx}: call count diverged 60 vs 400");
+            assert_eq!(calls_60, calls_500, "fx {fx}: call count diverged 60 vs 500");
+            assert_eq!(rng_60, rng_400, "fx {fx}: legacy particle RNG diverged 60 vs 400");
+            assert_eq!(rng_60, rng_500, "fx {fx}: legacy particle RNG diverged 60 vs 500");
+            assert_eq!(px_60, px_400, "fx {fx}: pixel output diverged 60 vs 400");
+            assert_eq!(px_60, px_500, "fx {fx}: pixel output diverged 60 vs 500");
+        }
+    }
+
+    #[test]
+    fn auto_2d_dims_covers_prime_and_high_ratio_lengths() {
+        for len in [1usize, 5, 51, 53, 251, 2200, 15991, 15997, 15999, TOTAL_LEDS] {
+            let (w, h) = auto_2d_dims(len);
+            let prod = w.saturating_mul(h);
+            assert!(prod <= TOTAL_LEDS, "len={len}: {w}x{h}={prod} exceeds TOTAL_LEDS");
+            assert!(prod >= len, "len={len}: {w}x{h}={prod} < len");
+        }
+    }
+
+    #[test]
+    fn only_bri_changed_checks_outputs_palettes_and_psu_limits() {
+        let base = EngineConfig {
+            bri: 100,
+            outputs: vec![crate::automation::OutputConfig {
+                name: "P1".into(),
+                addr: "192.0.2.10:4048".into(),
+                led_count: 100,
+                pins: 2,
+                leds_per_pin: 50,
+                pin_lengths: vec![50, 50],
+                color_order: crate::color::ColorOrder::Rgb,
+                abl_max_ma: 2000,
+                ma_per_channel: 20,
+                psu_group: 0,
+            }],
+            ..Default::default()
+        };
+        let mut bri_only = base.clone();
+        bri_only.bri = 120;
+        assert!(only_bri_changed(&base, &bri_only));
+
+        let mut out_diff = bri_only.clone();
+        out_diff.outputs[0].color_order = crate::color::ColorOrder::Grb;
+        assert!(!only_bri_changed(&base, &out_diff));
+
+        let mut pal_diff = bri_only.clone();
+        pal_diff.custom_palettes.push(Palette {
+            id: 100,
+            name: "Custom".into(),
+            stops: vec![(0, [255, 0, 0]), (255, [0, 0, 255])],
+        });
+        assert!(!only_bri_changed(&base, &pal_diff));
+
+        let mut psu_diff = bri_only.clone();
+        psu_diff.psu_limits_ma.insert(0, 1500);
+        assert!(!only_bri_changed(&base, &psu_diff));
     }
 }

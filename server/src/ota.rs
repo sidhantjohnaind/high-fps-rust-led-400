@@ -1,8 +1,25 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::net::UdpSocket;
+
+/// Per-Pico UDP 4050 serialization lock shared across API handlers and background hold-state resync.
+pub fn pico_udp_lock(ip: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 32 {
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(ip.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 pub const OTA_UDP_PORT: u16 = 4050;
 const OTA_MAGIC: &[u8; 4] = b"HFOT";
@@ -11,11 +28,15 @@ const OTA_CMD_DATA: u8 = 2;
 const OTA_CMD_COMMIT: u8 = 3;
 const OTA_CMD_CFG: u8 = 4;
 const OTA_CMD_PIN_CFG: u8 = 5;
+const OTA_CMD_HOLD_STATE: u8 = 6;
 const OTA_CMD_ACK_MASK: u8 = 0x80;
 
 const UF2_MAGIC0: u32 = 0x0A32_4655;
 const UF2_MAGIC1: u32 = 0x9E5D_5157;
 const UF2_MAGIC_END: u32 = 0x0AB1_6F30;
+const UF2_FLAG_NOT_MAIN_FLASH: u32 = 0x0000_0001;
+const UF2_FLAG_FAMILY_ID_PRESENT: u32 = 0x0000_2000;
+const RP2040_FAMILY_ID: u32 = 0xE48B_FF56;
 const XIP_BASE: u32 = 0x1000_0000;
 const OTA_MAX_SIZE: usize = 0x0E_0000; // 896 KB
 
@@ -43,11 +64,14 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 
 /// Accepts either a raw RP2040 `.bin` or a `.uf2` file and returns the contiguous flash image starting at `0x10000000`.
 pub fn extract_rp2040_image(raw: &[u8]) -> Result<Vec<u8>, String> {
-    if raw.len() >= 512
-        && raw.len() % 512 == 0
+    let looks_like_uf2 = raw.len() >= 8
         && u32::from_le_bytes(raw[0..4].try_into().unwrap()) == UF2_MAGIC0
-        && u32::from_le_bytes(raw[4..8].try_into().unwrap()) == UF2_MAGIC1
-    {
+        && u32::from_le_bytes(raw[4..8].try_into().unwrap()) == UF2_MAGIC1;
+
+    if looks_like_uf2 {
+        if raw.len() < 512 || raw.len() % 512 != 0 {
+            return Err("Malformed UF2 file (length must be a non-zero multiple of 512 bytes)".into());
+        }
         let mut min_addr = u32::MAX;
         let mut max_end = 0u32;
         let mut blocks: Vec<(u32, &[u8])> = Vec::new();
@@ -58,9 +82,25 @@ pub fn extract_rp2040_image(raw: &[u8]) -> Result<Vec<u8>, String> {
             if m0 != UF2_MAGIC0 || m1 != UF2_MAGIC1 || mend != UF2_MAGIC_END {
                 return Err("Corrupt UF2 block magic".into());
             }
+            let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
+            if (flags & UF2_FLAG_NOT_MAIN_FLASH) != 0 {
+                continue;
+            }
+            if (flags & UF2_FLAG_FAMILY_ID_PRESENT) != 0 {
+                let family_id = u32::from_le_bytes(blk[28..32].try_into().unwrap());
+                if family_id != RP2040_FAMILY_ID {
+                    return Err(format!(
+                        "Unsupported UF2 family ID {:#010x} (expected RP2040 {:#010x})",
+                        family_id, RP2040_FAMILY_ID
+                    ));
+                }
+            }
             let target = u32::from_le_bytes(blk[12..16].try_into().unwrap());
             let size = u32::from_le_bytes(blk[16..20].try_into().unwrap()) as usize;
-            if size == 0 || size > 476 {
+            if size > 476 {
+                return Err(format!("Invalid UF2 block payload size {} (> 476)", size));
+            }
+            if size == 0 {
                 continue;
             }
             if target < XIP_BASE {
@@ -96,6 +136,23 @@ pub fn extract_rp2040_image(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+async fn bind_matching_udp(ip: &str) -> Result<(UdpSocket, SocketAddr), String> {
+    let cleaned = ip.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip_addr: std::net::IpAddr = cleaned
+        .parse()
+        .map_err(|e| format!("Bad Pico IP {}: {}", ip, e))?;
+    let target = SocketAddr::new(ip_addr, OTA_UDP_PORT);
+    let bind_addr = if ip_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("Bind UDP socket failed: {}", e))?;
+    Ok((sock, target))
+}
+
 async fn send_and_wait_ack(
     sock: &UdpSocket,
     target: SocketAddr,
@@ -118,7 +175,7 @@ async fn send_and_wait_ack(
             }
             match tokio::time::timeout(rem, sock.recv_from(&mut rx)).await {
                 Ok(Ok((n, src_addr))) => {
-                    if src_addr.ip() != target.ip() {
+                    if src_addr.ip() != target.ip() || src_addr.port() != target.port() {
                         continue;
                     }
                     if n >= 12 && &rx[0..4] == OTA_MAGIC && rx[4] == (expected_cmd | OTA_CMD_ACK_MASK) {
@@ -133,7 +190,11 @@ async fn send_and_wait_ack(
                         return Ok(val);
                     }
                 }
-                _ => break,
+                Ok(Err(_)) => {
+                    tokio::time::sleep(Duration::from_millis(20).min(rem)).await;
+                    continue;
+                }
+                Err(_) => break,
             }
         }
     }
@@ -145,13 +206,7 @@ pub async fn push_ota_image(ip: &str, raw_firmware: &[u8]) -> Result<OtaResult, 
     let img = extract_rp2040_image(raw_firmware)?;
     let total = img.len();
     let crc = crc32_ieee(&img);
-    let target: SocketAddr = format!("{}:{}", ip, OTA_UDP_PORT)
-        .parse()
-        .map_err(|e| format!("Bad Pico IP {}: {}", ip, e))?;
-
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("Bind OTA UDP socket failed: {}", e))?;
+    let (sock, target) = bind_matching_udp(ip).await?;
 
     // 1. BEGIN (erases staging slot B at 0x10100000)
     let mut begin = Vec::with_capacity(16);
@@ -161,7 +216,8 @@ pub async fn push_ota_image(ip: &str, raw_firmware: &[u8]) -> Result<OtaResult, 
     begin.extend_from_slice(&0u16.to_le_bytes());
     begin.extend_from_slice(&(total as u32).to_le_bytes());
     begin.extend_from_slice(&crc.to_le_bytes());
-    send_and_wait_ack(&sock, target, &begin, OTA_CMD_BEGIN, None, 1500, 4).await?;
+    // Note: firmware/src/ota.c has no OTA_CMD_ABORT opcode; idle sessions auto-abort after 30 s.
+    send_and_wait_ack(&sock, target, &begin, OTA_CMD_BEGIN, Some(total as u32), 15000, 2).await?;
 
     // 2. DATA chunks (512 bytes = 2 flash pages, safe under MTU 1500)
     let mut off = 0usize;
@@ -185,7 +241,7 @@ pub async fn push_ota_image(ip: &str, raw_firmware: &[u8]) -> Result<OtaResult, 
     commit.push(OTA_CMD_COMMIT);
     commit.push(0);
     commit.extend_from_slice(&0u16.to_le_bytes());
-    let actual_crc = send_and_wait_ack(&sock, target, &commit, OTA_CMD_COMMIT, None, 1500, 3).await?;
+    let actual_crc = send_and_wait_ack(&sock, target, &commit, OTA_CMD_COMMIT, Some(crc), 1500, 3).await?;
 
     Ok(OtaResult {
         ok: true,
@@ -203,12 +259,7 @@ pub async fn push_pico_config(ip: &str, pins: u8, leds_per_pin: u16) -> Result<(
     if pins == 0 || pins > 22 || leds_per_pin == 0 || leds_per_pin > 400 || (pins as usize * leds_per_pin as usize) > 8800 {
         return Err("Invalid config (pins 1..22, leds_per_pin 1..400, total <= 8800)".into());
     }
-    let target: SocketAddr = format!("{}:{}", ip, OTA_UDP_PORT)
-        .parse()
-        .map_err(|e| format!("Bad Pico IP {}: {}", ip, e))?;
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("Bind UDP socket failed: {}", e))?;
+    let (sock, target) = bind_matching_udp(ip).await?;
 
     let mut pkt = [0u8; 8];
     pkt[0..4].copy_from_slice(OTA_MAGIC);
@@ -243,12 +294,7 @@ pub async fn push_pico_pin_lengths(ip: &str, lengths: &[u16]) -> Result<(u16, u1
         return Err(format!("total LEDs {} must be 1..=8800", total));
     }
 
-    let target: SocketAddr = format!("{}:{}", ip, OTA_UDP_PORT)
-        .parse()
-        .map_err(|e| format!("Bad Pico IP {}: {}", ip, e))?;
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("Bind UDP socket failed: {}", e))?;
+    let (sock, target) = bind_matching_udp(ip).await?;
 
     let mut pkt = Vec::with_capacity(8 + lengths.len() * 2);
     pkt.extend_from_slice(OTA_MAGIC);
@@ -262,6 +308,28 @@ pub async fn push_pico_pin_lengths(ip: &str, lengths: &[u16]) -> Result<(u16, u1
     let expected = ((max_l as u32) << 16) | (total as u32);
     send_and_wait_ack(&sock, target, &pkt, OTA_CMD_PIN_CFG, Some(expected), 800, 4).await?;
     Ok((max_l, total as u16))
+}
+
+/// Pushes the `hold_last_state` toggle to a Pico over UDP 4050 (toggle flag persisted in 0x1F1000;
+/// LED frame is held in RAM only — never written to flash — so LEDs freeze instead of blanking on LAN loss).
+pub async fn push_pico_hold_state(ip: &str, enabled: bool) -> Result<(), String> {
+    let (sock, target) = bind_matching_udp(ip).await?;
+    let val: u8 = if enabled { 1 } else { 0 };
+    let mut pkt = [0u8; 8];
+    pkt[0..4].copy_from_slice(OTA_MAGIC);
+    pkt[4] = OTA_CMD_HOLD_STATE;
+    pkt[5] = val;
+    send_and_wait_ack(
+        &sock,
+        target,
+        &pkt,
+        OTA_CMD_HOLD_STATE,
+        Some(val as u32),
+        800,
+        4,
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

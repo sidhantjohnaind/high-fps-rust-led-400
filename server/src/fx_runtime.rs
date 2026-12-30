@@ -135,8 +135,8 @@ pub fn color_add(c1: u32, c2: u32, preserve_cr: bool) -> u32 {
             wg <<= 8;
         }
     } else {
-        rb |= ((rb & 0x0100_0100).wrapping_sub((rb >> 8) & 0x0001_0001)) & two;
-        wg |= ((wg & 0x0100_0100).wrapping_sub((wg >> 8) & 0x0001_0001)) & two;
+        rb = (rb | (((rb & 0x0100_0100).wrapping_sub((rb >> 8) & 0x0001_0001)) & two)) & two;
+        wg = (wg | (((wg & 0x0100_0100).wrapping_sub((wg >> 8) & 0x0001_0001)) & two)) & two;
         wg <<= 8;
     }
     rb | wg
@@ -423,13 +423,23 @@ pub fn cos8_t(theta: u8) -> u8 {
 
 #[inline(always)]
 pub fn sin_approx(theta: f32) -> f32 {
-    let scaled = (theta * (65536.0 / std::f32::consts::TAU)) as i32 as u16;
+    let t = if theta.abs() > 1000.0 && theta.is_finite() {
+        theta % std::f32::consts::TAU
+    } else {
+        theta
+    };
+    let scaled = (t * (65536.0 / std::f32::consts::TAU)) as i32 as u16;
     sin16_t(scaled) as f32 * (1.0 / 32767.0)
 }
 
 #[inline(always)]
 pub fn cos_approx(theta: f32) -> f32 {
-    let scaled = (theta * (65536.0 / std::f32::consts::TAU)) as i32 as u16;
+    let t = if theta.abs() > 1000.0 && theta.is_finite() {
+        theta % std::f32::consts::TAU
+    } else {
+        theta
+    };
+    let scaled = (t * (65536.0 / std::f32::consts::TAU)) as i32 as u16;
     sin16_t(scaled.wrapping_add(0x4000)) as f32 * (1.0 / 32767.0)
 }
 
@@ -965,7 +975,7 @@ impl SegFxState {
         if lim <= min {
             return min;
         }
-        min + self.hw_random_lim((lim - min) as u32) as i32
+        min.wrapping_add(self.hw_random_lim(lim.wrapping_sub(min) as u32) as i32)
     }
     #[inline(always)]
     pub fn hw_random8(&mut self) -> u8 {
@@ -1065,6 +1075,18 @@ impl SegFxPool {
         ));
         let last = self.legacy_particles.len() - 1;
         &mut self.legacy_particles[last].3
+    }
+
+    /// Evicts state slots and legacy particle pools for deleted segments.
+    pub fn retain_active(&mut self, active_ids: &[u8]) {
+        self.retain_active_split(active_ids, active_ids);
+    }
+
+    /// Evicts state slots and legacy particle pools against separate active segment ID sets.
+    pub fn retain_active_split(&mut self, fx_ids: &[u8], particle_ids: &[u8]) {
+        self.slots.retain(|(id, _)| fx_ids.contains(id));
+        self.legacy_particles
+            .retain(|(id, _, _, _)| particle_ids.contains(id));
     }
 }
 
@@ -1285,7 +1307,7 @@ impl<'a> SegFxCtx<'a> {
     pub fn blur2d(&mut self, blur_x: u8, blur_y: u8, smear: bool) {
         let cols = self.width;
         let rows = self.height;
-        if cols == 0 || rows == 0 || self.state.pixels.len() < cols * rows {
+        if cols == 0 || rows == 0 || self.state.pixels.len() < cols.saturating_mul(rows) {
             return;
         }
         if blur_x != 0 && cols > 1 {
@@ -1562,7 +1584,7 @@ impl<'a> SegFxCtx<'a> {
                 } else {
                     a = map_i64(a as i64, 16, 255, 64, 192) as u32;
                 }
-                a = 255 - a;
+                a = 255u8.wrapping_sub(a as u8) as u32;
             }
             let s = if dual {
                 sin_gap(a as u16)
@@ -1692,7 +1714,7 @@ impl<'a> SegFxCtx<'a> {
 
     pub fn glitter_base(&mut self, intensity: u8, col: u32) {
         if intensity > self.state.hw_random8() && self.len > 0 {
-            let idx = self.state.hw_random16_lim(self.len as u16) as usize;
+            let idx = self.state.hw_random16_lim(self.len.min(u16::MAX as usize) as u16) as usize;
             self.set_pixel_color(idx, col);
         }
     }

@@ -88,11 +88,14 @@ fn realtime_artnet_e131_tpm2_drgb_takeover() {
     assert_eq!(&ch.latest.load().rgb[0..6], &[10, 20, 30, 40, 50, 60]);
 
     // TPM2.net packet
-    let mut tpm2 = vec![0u8; 6 + 3];
+    let mut tpm2 = vec![0u8; 6 + 3 + 1];
     tpm2[0] = 0x9C;
     tpm2[1] = 0xDA;
     tpm2[3] = 3;
+    tpm2[4] = 1;
+    tpm2[5] = 1;
     tpm2[6..9].copy_from_slice(&[77, 88, 99]);
+    tpm2[9] = 0x36;
     ch.ingest(&tpm2, "TPM2.net");
     assert_eq!(ch.latest.load().active_protocol, Some("TPM2.net"));
     assert_eq!(&ch.latest.load().rgb[0..3], &[77, 88, 99]);

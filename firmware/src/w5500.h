@@ -27,12 +27,14 @@ bool    w5500_init(const w5500_net_config_t *cfg);
 void    w5500_apply_net_config(const w5500_net_config_t *cfg);
 uint8_t w5500_version(void);
 bool    w5500_verify_config(const w5500_net_config_t *cfg);
+void    w5500_set_safe_spi_clock(void);
 void    w5500_open_udp_socket(uint8_t sock, uint16_t port);
+void    w5500_close_socket(uint8_t sock);
 bool    w5500_link_up(void);
 void    w5500_ensure_udp_socket(uint8_t sock, uint16_t port);
 int     w5500_recv_udp(uint8_t sock, uint8_t *buf, size_t max_len);
 int     w5500_recv_udp_from(uint8_t sock, uint8_t *buf, size_t max_len, uint8_t src_ip[4], uint16_t *src_port);
-void    w5500_send_udp_to(uint8_t sock, const uint8_t dst_ip[4], uint16_t dst_port, const uint8_t *data, size_t len);
-void    w5500_send_udp_broadcast(uint8_t sock, uint16_t dst_port, const uint8_t *data, size_t len);
+bool    w5500_send_udp_to(uint8_t sock, const uint8_t dst_ip[4], uint16_t dst_port, const uint8_t *data, size_t len);
+bool    w5500_send_udp_broadcast(uint8_t sock, uint16_t dst_port, const uint8_t *data, size_t len);
 
 #endif

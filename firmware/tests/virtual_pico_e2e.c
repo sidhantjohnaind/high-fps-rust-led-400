@@ -3,7 +3,7 @@
 // runs real `ddp_ingest_packet()` + `transpose_bitplanes_rgb()`, and verifies:
 //   - Zero rejected frames on valid 3-chunk DDP streams
 //   - Exact pixel->GPIO bit-plane mapping (and 0 on reserved GPIOs 16..19, 23..25)
-//   - Clean frame rejection on 1% simulated packet loss (no torn frames)
+//   - Clean frame rejection on 2% simulated packet loss (1 in 50 packets; no torn frames)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <assert.h>
@@ -43,8 +43,8 @@ int main(void) {
     fflush(stdout);
 
     uint8_t pkt[1600];
-    uint8_t rgb1[FRAME_BYTES] = {0}, rgb2[FRAME_BYTES] = {0};
-    uint32_t planes1[BITPLANES_COUNT], planes2[BITPLANES_COUNT];
+    static uint8_t rgb1[MAX_FRAME_BYTES] = {0}, rgb2[MAX_FRAME_BYTES] = {0};
+    static uint32_t planes1[MAX_BITPLANES], planes2[MAX_BITPLANES];
     ddp_rx_state_t st1 = {0}, st2 = {0};
 
     int latched1 = 0, latched2 = 0;
@@ -57,9 +57,9 @@ int main(void) {
             pkts1++;
             if (latched1 >= 100 && (pkts1 % 50) == 0) {
                 dropped1++;
-            } else if (ddp_ingest_packet(pkt, (size_t)n1, rgb1, FRAME_BYTES, &st1)) {
-                transpose_bitplanes_rgb(rgb1, planes1);
-                for (int i = 0; i < BITPLANES_COUNT; i++) {
+            } else if (ddp_ingest_packet(pkt, (size_t)n1, rgb1, MAX_FRAME_BYTES, &st1)) {
+                transpose_bitplanes_rgb(rgb1, planes1, MAX_LED_CHANNELS, MAX_LEDS_PER_CH);
+                for (int i = 0; i < MAX_BITPLANES; i++) {
                     assert((planes1[i] & RESERVED_GPIO_MASK) == 0);
                 }
                 latched1++;
@@ -69,9 +69,9 @@ int main(void) {
         int n2 = recvfrom(s2, (char *)pkt, sizeof(pkt), 0, NULL, NULL);
         if (n2 > 0) {
             pkts2++;
-            if (ddp_ingest_packet(pkt, (size_t)n2, rgb2, FRAME_BYTES, &st2)) {
-                transpose_bitplanes_rgb(rgb2, planes2);
-                for (int i = 0; i < BITPLANES_COUNT; i++) {
+            if (ddp_ingest_packet(pkt, (size_t)n2, rgb2, MAX_FRAME_BYTES, &st2)) {
+                transpose_bitplanes_rgb(rgb2, planes2, MAX_LED_CHANNELS, MAX_LEDS_PER_CH);
+                for (int i = 0; i < MAX_BITPLANES; i++) {
                     assert((planes2[i] & RESERVED_GPIO_MASK) == 0);
                 }
                 latched2++;

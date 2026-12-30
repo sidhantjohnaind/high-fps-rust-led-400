@@ -406,7 +406,10 @@ fn rand16_lim(rng: &mut u64, lim: u16) -> u16 {
 
 #[inline(always)]
 fn rand16_range(rng: &mut u64, min: u16, lim: u16) -> u16 {
-    let delta = lim.wrapping_sub(min);
+    if lim <= min {
+        return min;
+    }
+    let delta = lim - min;
     rand16_lim(rng, delta).wrapping_add(min)
 }
 
@@ -443,6 +446,16 @@ fn read_i32(data: &[u8], off: usize) -> i32 {
 #[inline(always)]
 fn write_i32(data: &mut [u8], off: usize, val: i32) {
     write_u32(data, off, val as u32);
+}
+
+#[inline(always)]
+fn hash_settings_u16(vals: &[u16]) -> u16 {
+    let mut h: u32 = 0x811C_9DC5;
+    for &v in vals {
+        h ^= v as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    ((h >> 16) ^ h) as u16
 }
 
 #[inline(always)]
@@ -713,6 +726,8 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
             for j in 0..num_rockets {
                 ps.sources[j].source.ttl = (500 * j) as u16;
                 ps.sources[j].source.vy = -1;
+                ps.sources[j].source_flags.custom1 = true; // explicit standby phase
+                ps.sources[j].source_flags.outofbounds = true;
             }
         }
     }
@@ -736,20 +751,18 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
 
     let max_x_half = (ps.max_x >> 1).max(0) as u32;
     let max_x_qtr = ps.max_x >> 2;
+    let mut explode = [false; NUMBER_OF_SOURCES];
     for j in 0..num_rockets {
         let mut src = ps.sources[j];
-        ps.apply_gravity_part(&mut src.source);
-        ps.particle_move_update(
-            &mut src.source,
-            &mut src.source_flags,
-            None,
-            None,
-            &mut ctx.state.rng,
-        );
-        if src.source.ttl == 0 {
-            if src.source.vy > 0 {
-                src.source.vy = 0;
-            } else if src.source.vy < 0 {
+        if src.source_flags.custom1 {
+            // Standby phase: keep parked offscreen and count down ttl without bounce/OOB kill.
+            src.source.y = ps.max_y.saturating_add(1000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            src.source_flags.outofbounds = true;
+            if src.source.ttl > 0 {
+                src.source.ttl -= 1;
+            } else {
+                src.source_flags.custom1 = false;
+                src.source_flags.outofbounds = false;
                 src.source.y = PS_P_RADIUS as i16;
                 let rx = max_x_qtr.saturating_add(rand32_lim(&mut ctx.state.rng, max_x_half) as i32);
                 src.source.x = rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -764,6 +777,21 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
                 src.vx = 0;
                 src.vy = -5;
                 src.var = 4;
+            }
+        } else {
+            // Rising phase: disable wall bounce so rockets never loop explosions on tiny matrices.
+            ps.apply_gravity_part(&mut src.source);
+            let mut rocket_opts = ps.settings;
+            rocket_opts.bounce_y = false;
+            ps.particle_move_update(
+                &mut src.source,
+                &mut src.source_flags,
+                Some(rocket_opts),
+                None,
+                &mut ctx.state.rng,
+            );
+            if src.source.ttl == 0 || src.source.vy <= 0 {
+                explode[j] = true;
             }
         }
         ps.sources[j] = src;
@@ -782,11 +810,8 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
         let mut frequency = 0u32;
         let mut counter = 0i32;
 
-        if src.source.vy > 0 {
-            emit_particles = 1;
-        } else if src.source.vy < 0 {
-            emit_particles = 0;
-        } else {
+        if explode[j] {
+            src.source_flags.custom1 = true;
             src.source.hue = rand8(&mut ctx.state.rng);
             src.source.sat = (rand16_lim(&mut ctx.state.rng, 55) as u8).wrapping_add(200);
             src.max_life = 200;
@@ -814,6 +839,10 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
                 emit_particles = (per_circle.saturating_mul(circles)).max(0) as u32;
                 src.var = (angle & 1) as i8;
             }
+        } else if !src.source_flags.custom1 {
+            emit_particles = 1;
+        } else {
+            emit_particles = 0;
         }
 
         for _ in 0..emit_particles {
@@ -838,9 +867,9 @@ fn mode_particlefireworks(ctx: &mut SegFxCtx<'_>) {
                 }
             }
         }
-        if emit_particles == 0 {
+        if src.source_flags.custom1 {
             src.source.y = ps.max_y.saturating_add(1000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            src.source.ttl = 0;
+            src.source_flags.outofbounds = true;
         }
         ps.sources[j] = src;
     }
@@ -915,21 +944,29 @@ fn mode_particlevortex(ctx: &mut SegFxCtx<'_>) {
     let mut current_speed = ctx.state.step as i32;
 
     if ctx.c2 > 0 {
+        if ctx.state.data.len() < 4 {
+            ctx.state.allocate_data(4);
+        }
         let mut change_interval = 1040u32.saturating_sub((ctx.c2 as u32) << 2);
         direction = (ctx.state.aux1 & 0x01) != 0;
-        if ctx.o3 {
-            let lim = change_interval.min(u16::MAX as u32) as u16;
-            change_interval = 20u32
-                .saturating_add(change_interval)
-                .saturating_add(rand16_lim(&mut ctx.state.rng, lim) as u32);
-        }
-        if change_interval > 0 && ctx.state.call % change_interval == 0 {
-            ctx.state.aux1 |= 0x02;
-            if direction {
-                ctx.state.aux1 &= !0x01;
-            } else {
-                ctx.state.aux1 |= 0x01;
+        let next_call = read_u32(&ctx.state.data, 0);
+        if ctx.state.call == 0 || (ctx.state.call.wrapping_sub(next_call) as i32) >= 0 {
+            if ctx.state.call != 0 && next_call != 0 {
+                ctx.state.aux1 |= 0x02;
+                if direction {
+                    ctx.state.aux1 &= !0x01;
+                } else {
+                    ctx.state.aux1 |= 0x01;
+                }
             }
+            if ctx.o3 {
+                let lim = change_interval.min(u16::MAX as u32) as u16;
+                change_interval = 20u32
+                    .saturating_add(change_interval)
+                    .saturating_add(rand16_lim(&mut ctx.state.rng, lim) as u32);
+            }
+            let target = ctx.state.call.wrapping_add(change_interval.max(1));
+            write_u32(&mut ctx.state.data, 0, if target == 0 { 1 } else { target });
         }
     }
 
@@ -1392,7 +1429,7 @@ fn mode_particleimpact(ctx: &mut SegFxCtx<'_>) {
             0
         } else {
             src.source.vy = 10;
-            let hi = rand16_lim(&mut ctx.state.rng, (used >> 2).min(u16::MAX as usize) as u16) as i32;
+            let hi = (rand16_lim(&mut ctx.state.rng, (used >> 2).min(u16::MAX as usize) as u16) as i32).max(10);
             map_i32(ctx.intensity as i32, 0, 255, 10, hi).max(0) as u32
         };
         ps.sources[i] = src;
@@ -1957,10 +1994,20 @@ fn mode_particleblobs(ctx: &mut SegFxCtx<'_>) {
 
     if ctx.audio.is_active() && ctx.o3 {
         let vol_smth = ctx.audio.volume_smth;
-        if let Some(adv) = ps.adv_part_props.as_mut() {
-            let count = used.min(adv.len());
-            for a in &mut adv[..count] {
-                a.size = vol_smth;
+        if let (Some(adv), Some(adv_sz)) = (ps.adv_part_props.as_mut(), ps.adv_part_size.as_mut()) {
+            let count = used.min(adv.len()).min(adv_sz.len());
+            for i in 0..count {
+                if ps.particles[i].ttl == 0 {
+                    continue;
+                }
+                let scaled = ((adv_sz[i].maxsize as u16 * vol_smth as u16) / 255) as u8;
+                let next_size = scaled.max(1);
+                adv[i].size = next_size;
+                // Avoid killing active shrinking blobs when volume drops near silence.
+                if adv_sz[i].shrink && next_size <= 16 {
+                    adv_sz[i].shrink = false;
+                    adv_sz[i].grow = true;
+                }
             }
         }
     }
@@ -2143,17 +2190,21 @@ fn mode_particle_drip(ctx: &mut SegFxCtx<'_>) {
         ps.sources[0].source.x = ps.max_x.saturating_sub(PS_P_RADIUS_1D);
     }
 
-    if ctx.state.aux1 != ctx.intensity as u16 {
-        ctx.state.aux0 = 1;
+    if ctx.state.data.len() < 4 {
+        ctx.state.allocate_data(4);
+    }
+    if ctx.state.call == 0 || ctx.state.aux1 != ctx.intensity as u16 {
+        write_u32(&mut ctx.state.data, 0, ctx.state.call);
     }
     ctx.state.aux1 = ctx.intensity as u16;
 
-    let emit_mod = (ctx.state.aux0 as u32).max(1);
-    if ctx.state.call % emit_mod == 0 {
+    let next_call = read_u32(&ctx.state.data, 0);
+    if (ctx.state.call.wrapping_sub(next_call) as i32) >= 0 {
         let interval = 300u32 / (ctx.intensity as u32 + 1);
-        ctx.state.aux0 = interval
+        let delay = interval
             .saturating_add(rand32_lim(&mut ctx.state.rng, interval + 5))
-            .clamp(1, u16::MAX as u32) as u16;
+            .clamp(1, u16::MAX as u32);
+        write_u32(&mut ctx.state.data, 0, ctx.state.call.wrapping_add(delay));
         ps.sources[0].source.hue = rand8(&mut ctx.state.rng);
         let src = ps.sources[0];
         ps.spray_emit(src, &mut ctx.state.rng);
@@ -2247,13 +2298,15 @@ fn mode_particle_pinball(ctx: &mut SegFxCtx<'_>) {
     ps.set_used_particles(max_particles.clamp(1, 255) as u8);
 
     let used = ps.used_particles.min(ps.particles.len()).max(1);
-    let settings_sum = (ctx.speed as u16)
-        .wrapping_add(ctx.intensity as u16)
-        .wrapping_add(ctx.o2 as u16)
-        .wrapping_add(ctx.c1 as u16)
-        .wrapping_add(ctx.c3 as u16)
-        .wrapping_add(used as u16);
-    let update_balls = ctx.state.aux1 != settings_sum;
+    let settings_sum = hash_settings_u16(&[
+        ctx.speed as u16,
+        ctx.intensity as u16,
+        ctx.o2 as u16,
+        ctx.c1 as u16,
+        ctx.c3 as u16,
+        used as u16,
+    ]);
+    let update_balls = ctx.state.call == 0 || ctx.state.aux1 != settings_sum;
     if update_balls {
         ctx.state.step = ctx.state.call;
         ps.sources[0].max_life = if ctx.c3 != 0 { 1000 } else { 0xFFFF };
@@ -2406,7 +2459,10 @@ fn mode_particle_dancing_shadows(ctx: &mut SegFxCtx<'_>) {
     }
     ctx.state.aux0 = ctx.speed as u16;
 
-    if dead_particles > 5 && (ctx.state.call & 0x03) == 0 {
+    let min_dead = 5.min(used.saturating_sub(1)) as u32;
+    if (dead_particles > min_dead || (used == 1 && dead_particles > 0))
+        && (ctx.state.call & 0x03) == 0
+    {
         let spot_type = rand16_lim(&mut ctx.state.rng, SPOT_TYPES_COUNT);
         let mut speed = (2
             + rand16_lim(&mut ctx.state.rng, 2 + (ctx.speed >> 1) as u16) as i32
@@ -2504,7 +2560,11 @@ fn mode_particle_fireworks_1d(ctx: &mut SegFxCtx<'_>) {
     ps.set_motion_blur(ctx.c2);
     let gravity = 1 + (ctx.speed as i32 >> 3);
     ps.set_gravity(if ctx.speed != 0 { gravity as i8 } else { 0 });
-    ps.set_particle_size(if ctx.o3 { 1 } else { 0 });
+    if ctx.o3 {
+        ps.per_particle_size = true;
+    } else {
+        ps.set_particle_size(0);
+    }
 
     let mut src = ps.sources[0];
     if src.source_flags.custom1 {
@@ -3067,15 +3127,17 @@ fn mode_particle_chase(ctx: &mut SegFxCtx<'_>) {
         .clamp(1, used as i32) as usize;
     let mut hue_step = 1 + ((((ctx.c2 as u32) << 19) / num_particles as u32) >> 16) as i32;
 
-    let settings_sum = (ctx.speed as u16)
-        .wrapping_add(ctx.intensity as u16)
-        .wrapping_add(ctx.c1 as u16)
-        .wrapping_add(ctx.c2 as u16)
-        .wrapping_add(ctx.o1 as u16)
-        .wrapping_add(ctx.o2 as u16)
-        .wrapping_add(ctx.o3 as u16);
+    let settings_sum = hash_settings_u16(&[
+        ctx.speed as u16,
+        ctx.intensity as u16,
+        ctx.c1 as u16,
+        ctx.c2 as u16,
+        ctx.o1 as u16,
+        ctx.o2 as u16,
+        ctx.o3 as u16,
+    ]);
 
-    if ctx.state.aux0 != settings_sum {
+    if ctx.state.call == 0 || ctx.state.aux0 != settings_sum {
         let adv0_size = ps
             .adv_part_props
             .as_ref()
@@ -3686,10 +3748,10 @@ fn mode_particle_springy(ctx: &mut SegFxCtx<'_>) {
     let used = ps.used_particles.min(ps.particles.len()).max(1);
     let spring_length = ps.max_x / used as i32;
     let spring_k = map_i32(ctx.speed as i32, 0, 255, 5, 35);
-    let settings_sum = (ctx.c1 as u16).wrapping_add(ctx.o2 as u16);
+    let settings_sum = hash_settings_u16(&[ctx.c1 as u16, ctx.o2 as u16]);
     ps.set_particle_size(if ctx.o2 { 120 } else { 1 });
 
-    if ctx.state.aux0 != settings_sum {
+    if ctx.state.call == 0 || ctx.state.aux0 != settings_sum {
         for i in 0..used {
             if let Some(adv) = ps.adv_part_props.as_mut() {
                 if i < adv.len() {
@@ -3737,17 +3799,16 @@ fn mode_particle_springy(ctx: &mut SegFxCtx<'_>) {
         write_i32(&mut ctx.state.data, i * 4, fi);
         let fp = read_i32(&ctx.state.data, (i - 1) * 4).saturating_sub(force);
         write_i32(&mut ctx.state.data, (i - 1) * 4, fp);
-
-        if i == used - 1 {
-            let max_bound = ps.max_x.saturating_add(spring_length);
-            if ps.particles[i].x >= max_bound {
-                ps.particles[i].x = max_bound;
-            }
-            let dx_right = (spring_length >> 1).saturating_sub(ps.max_x.saturating_sub(ps.particles[i].x));
-            let fr = read_i32(&ctx.state.data, i * 4).saturating_sub(dx_right.saturating_mul(spring_k));
-            write_i32(&mut ctx.state.data, i * 4, fr);
-        }
     }
+
+    let last = used - 1;
+    let max_bound = ps.max_x.saturating_add(spring_length);
+    if ps.particles[last].x >= max_bound {
+        ps.particles[last].x = max_bound;
+    }
+    let dx_right = (spring_length >> 1).saturating_sub(ps.max_x.saturating_sub(ps.particles[last].x));
+    let fr = read_i32(&ctx.state.data, last * 4).saturating_sub(dx_right.saturating_mul(spring_k));
+    write_i32(&mut ctx.state.data, last * 4, fr);
 
     let dampen_interval = (9i32 - (ctx.speed as i32 >> 5)).max(1) as u32;
     let dampen = (ctx.state.call % dampen_interval) == 0;
